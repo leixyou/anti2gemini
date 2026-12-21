@@ -102,15 +102,17 @@ test("Swarm lifecycle: concurrency queue, worktree isolation, zero-flicker poll,
 
     const mgr = createSwarmManager(mockRunAx);
 
-    // 1. Create swarm (defaults to Carbon 高, max_concurrency=2 for queue testing)
+    // 1. Create swarm (defaults to Carbon 高, max_concurrency=2 for queue testing; explicit ephemeral mode)
     const created = await mgr.createSwarm({
       title: "Unit test swarm",
       repo_dir: repoDir,
       max_concurrency: 2,
+      persistent_worktrees: false,
     });
     assert.equal(created.ok, true);
     assert.equal(created.default_model, DEFAULT_SWARM_MODEL);
     assert.equal(created.max_concurrency, 2);
+    assert.equal(created.persistent_worktrees, false);
 
     // 2. Add 3 workers (2 authors with worktrees + 1 queued author + 1 queued reader)
     const added = await mgr.addWorkers({
