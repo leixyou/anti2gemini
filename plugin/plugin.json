@@ -1,7 +1,7 @@
 {
   "name": "anti2gemini",
   "displayName": "Anti2Gemini (Mac Gemini App + Swarm)",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "author": {
     "name": "leixyou",
     "url": "https://github.com/leixyou"
@@ -9,10 +9,10 @@
   "homepage": "https://github.com/leixyou/anti2gemini",
   "repository": "https://github.com/leixyou/anti2gemini",
   "logo": "assets/logo.svg",
-  "description": "Bridge Antigravity to the native macOS Gemini App via MCP tools, Accessibility automation, and an interactive MCP App visual Swarm panel (aux_pane side pane + global sidebar dashboard): Q&A, long-document summarization, full-history second-brain search, single-task local coding delegation, and parallel multi-worker Gemini-Swarm orchestration with isolated git worktrees (default Carbon 高 + auto-approve).",
+  "description": "Bridge Antigravity to the native macOS Gemini App via MCP tools, Accessibility automation, and an interactive MCP App visual Swarm panel (aux_pane side pane + global sidebar dashboard): Q&A, long-document summarization, full-history second-brain search, single-task local coding delegation, and parallel multi-worker Gemini-Swarm orchestration with Project Session Pool reuse & Persistent Worktree Slots (default Carbon 高 + auto-approve).",
   "suggestedPrompts": [
-    "用 /gemini-swarm 把当前项目的多个模块拆给 Mac 版 Gemini App 并行开发，自动验收合并",
-    "打开 Gemini-Swarm 可视化监控面板，查看各并行 Worker 的实时进度、Diff 与消息板",
+    "用 /gemini-swarm 把当前项目的多个模块拆给 Mac 版 Gemini App 并行开发，自动复用会话池与持久化槽位并验收合并",
+    "打开 Gemini-Swarm 可视化监控面板，查看各并行 Worker 的实时进度、Diff、消息板与 Sessions 会话池",
     "搜索我在 Gemini App 历史对话里讨论过的某个主题，并提取最近几轮要点",
     "让 Mac 版 Gemini App 帮我总结项目里的长文档"
   ]

@@ -9,6 +9,9 @@ fi
 
 echo "=== [1/3] Syntax & Unit Tests ==="
 node --check "$ROOT_DIR/mcp-server/lib.mjs"
+if [ -f "$ROOT_DIR/mcp-server/session-pool.mjs" ]; then
+  node --check "$ROOT_DIR/mcp-server/session-pool.mjs"
+fi
 node --check "$ROOT_DIR/mcp-server/swarm.mjs"
 if [ -f "$ROOT_DIR/mcp-server/panel.mjs" ]; then
   node --check "$ROOT_DIR/mcp-server/panel.mjs"
@@ -19,6 +22,9 @@ TEST_FILES=(
   "$ROOT_DIR/mcp-server/test/lib.test.mjs"
   "$ROOT_DIR/mcp-server/test/swarm.test.mjs"
 )
+if [ -f "$ROOT_DIR/mcp-server/test/session-pool.test.mjs" ]; then
+  TEST_FILES+=("$ROOT_DIR/mcp-server/test/session-pool.test.mjs")
+fi
 if [ -f "$ROOT_DIR/mcp-server/test/panel.test.mjs" ]; then
   TEST_FILES+=("$ROOT_DIR/mcp-server/test/panel.test.mjs")
 fi
@@ -51,22 +57,31 @@ const transport = new StdioClientTransport({
   command: process.execPath,
   args: [path.join(rootDir, "mcp-server/index.mjs")],
 });
-const client = new Client({ name: "anti2gemini-regression", version: "3.1.0" });
+const client = new Client({ name: "anti2gemini-regression", version: "3.2.0" });
 await client.connect(transport);
 
 let origConvId = null;
 let origModel = null;
 
 try {
-  // 1. Verify all 25 MCP tools registered (14 core + 7 swarm + 1 gemini_swarm_panel + 3 app-only)
+  // 1. Verify all 26 MCP tools registered (14 core + 8 swarm + 1 gemini_swarm_panel + 3 app-only)
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  assert.equal(names.length, 25, `Expected 25 tools, got ${names.length}: ${names.join(", ")}`);
+  assert.equal(names.length, 26, `Expected 26 tools, got ${names.length}: ${names.join(", ")}`);
   assert.ok(names.includes("gemini_search_conversations"), "Missing gemini_search_conversations");
   assert.ok(names.includes("gemini_swarm_create"), "Missing gemini_swarm_create");
   assert.ok(names.includes("gemini_swarm_poll"), "Missing gemini_swarm_poll");
   assert.ok(names.includes("gemini_swarm_merge"), "Missing gemini_swarm_merge");
+  assert.ok(names.includes("gemini_swarm_sessions"), "Missing gemini_swarm_sessions");
   assert.ok(names.includes("gemini_swarm_panel"), "Missing gemini_swarm_panel");
+
+  const sessionsRes = await client.callTool({ name: "gemini_swarm_sessions", arguments: { action: "list" } });
+  assert.ok(!sessionsRes.isError, sessionsRes.content?.[0]?.text ?? "gemini_swarm_sessions call failed");
+  assert.equal(
+    sessionsRes.structuredContent?.ok,
+    true,
+    `Expected gemini_swarm_sessions structuredContent.ok === true, got: ${JSON.stringify(sessionsRes.structuredContent)}`
+  );
 
   const panelTool = tools.find((t) => t.name === "gemini_swarm_panel");
   assert.ok(panelTool, "Missing gemini_swarm_panel definition");
@@ -96,7 +111,7 @@ try {
       `Expected ${appToolName} _meta.ui.visibility to contain "app" and NOT "model", got: ${JSON.stringify(visibility)}`
     );
   }
-  console.log("  [PASS] 25 MCP tools registered (14 core + 7 swarm + 1 panel + 3 app-only) with valid UI _meta");
+  console.log("  [PASS] 26 MCP tools registered (14 core + 8 swarm + 1 panel + 3 app-only) + gemini_swarm_sessions OK");
 
   // 1b. Verify MCP App resource registration, HTML bundle read, and gemini_swarm_panel call
   const { resources } = await client.listResources();
