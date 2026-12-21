@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { createSwarmManager, DEFAULT_SWARM_MODEL } from "../swarm.mjs";
+import { createSwarmManager, DEFAULT_SWARM_MODEL, getWorktreeBaseDir } from "../swarm.mjs";
 
 async function makeTempGitRepo() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "anti2gemini-sw-repo-"));
@@ -16,6 +16,21 @@ async function makeTempGitRepo() {
   execFileSync("git", ["commit", "-q", "-m", "initial commit"], { cwd: dir });
   return dir;
 }
+
+test("getWorktreeBaseDir isolates default path by UID and honors env override", () => {
+  const prevWt = process.env.ANTI2GEMINI_WORKTREE_BASE;
+  try {
+    delete process.env.ANTI2GEMINI_WORKTREE_BASE;
+    const uidSuffix = typeof process.geteuid === "function" ? process.geteuid() : "user";
+    assert.equal(getWorktreeBaseDir(), `/tmp/anti2gemini-worktrees-${uidSuffix}`);
+
+    process.env.ANTI2GEMINI_WORKTREE_BASE = "~/custom-anti2gemini-wt";
+    assert.equal(getWorktreeBaseDir(), path.join(os.homedir(), "custom-anti2gemini-wt"));
+  } finally {
+    if (prevWt === undefined) delete process.env.ANTI2GEMINI_WORKTREE_BASE;
+    else process.env.ANTI2GEMINI_WORKTREE_BASE = prevWt;
+  }
+});
 
 test("Swarm lifecycle: concurrency queue, worktree isolation, zero-flicker poll, auto-commit merge & conflict abort", async () => {
   const repoDir = await makeTempGitRepo();

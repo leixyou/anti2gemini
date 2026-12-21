@@ -24,11 +24,24 @@ export function getSwarmHome() {
   return path.join(os.homedir(), ".gemini", "anti2gemini-swarms");
 }
 
+const LEGACY_WORKTREE_BASE = "/tmp/anti2gemini-worktrees";
+
 export function getWorktreeBaseDir() {
   if (process.env.ANTI2GEMINI_WORKTREE_BASE) {
     return resolveUserPath(process.env.ANTI2GEMINI_WORKTREE_BASE);
   }
-  return "/tmp/anti2gemini-worktrees";
+  const uidSuffix = typeof process.geteuid === "function" ? process.geteuid() : "user";
+  return `${LEGACY_WORKTREE_BASE}-${uidSuffix}`;
+}
+
+function isManagedWorktreePath(dirPath) {
+  if (!dirPath) return false;
+  const resolved = path.resolve(dirPath);
+  const bases = [path.resolve(getWorktreeBaseDir())];
+  if (!process.env.ANTI2GEMINI_WORKTREE_BASE) {
+    bases.push(path.resolve(LEGACY_WORKTREE_BASE));
+  }
+  return bases.some((base) => resolved.startsWith(base + path.sep));
 }
 
 function sanitizeName(raw) {
@@ -268,7 +281,7 @@ async function ensureWorkerWorktree(swarm, worker) {
 
 async function cleanupWorkerWorktree(swarm, worker, { deleteBranch = false } = {}) {
   if (worker.workspace_mode !== "worktree") return;
-  if (worker.workspace_dir && worker.workspace_dir.startsWith(getWorktreeBaseDir())) {
+  if (isManagedWorktreePath(worker.workspace_dir)) {
     try {
       await git(swarm.repo_dir, ["worktree", "remove", "--force", worker.workspace_dir]);
     } catch {

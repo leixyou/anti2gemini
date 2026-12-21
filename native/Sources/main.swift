@@ -5,8 +5,9 @@ import Foundation
 // MARK: - Constants & JSON Helpers
 
 let kGeminiBundleID = "com.google.GeminiMacOS"
-let kLockPath = "/tmp/anti2gemini.lock"
-let kModelCachePath = "/tmp/anti2gemini-models.json"
+let kProcessEUID = geteuid()
+let kLockPath = "/tmp/anti2gemini-\(kProcessEUID).lock"
+let kModelCachePath = "/tmp/anti2gemini-models-\(kProcessEUID).json"
 let kModelCacheTTL: TimeInterval = 24 * 3600
 
 struct BridgeError: Error, LocalizedError {
@@ -55,14 +56,34 @@ final class FileLock {
 
     func acquire() throws {
         if fd >= 0 { return }
-        fd = open(kLockPath, O_CREAT | O_RDWR, 0o600)
+        fd = open(kLockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         if fd < 0 {
-            throw BridgeError("lock_failed", "Failed to open lock file at \(kLockPath)")
+            let errCode = errno
+            let errText = String(cString: strerror(errCode))
+            let hint = (errCode == EACCES || errCode == EPERM || errCode == ELOOP)
+                ? " Check ownership/type of \(kLockPath) and avoid running gemini-ax with sudo."
+                : ""
+            throw BridgeError("lock_failed", "Failed to open lock file at \(kLockPath): \(errText) (errno \(errCode)).\(hint)")
         }
-        if flock(fd, LOCK_EX) != 0 {
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let errCode = errno
+            let errText = String(cString: strerror(errCode))
             close(fd)
             fd = -1
-            throw BridgeError("lock_failed", "Failed to acquire lock at \(kLockPath)")
+            throw BridgeError("lock_failed", "Failed to stat lock file at \(kLockPath): \(errText) (errno \(errCode)).")
+        }
+        if (st.st_mode & S_IFMT) != S_IFREG || st.st_uid != kProcessEUID {
+            close(fd)
+            fd = -1
+            throw BridgeError("lock_failed", "Unsafe lock file at \(kLockPath) (expected regular file owned by uid \(kProcessEUID)). Remove it and re-run without sudo.")
+        }
+        if flock(fd, LOCK_EX) != 0 {
+            let errCode = errno
+            let errText = String(cString: strerror(errCode))
+            close(fd)
+            fd = -1
+            throw BridgeError("lock_failed", "Failed to acquire lock at \(kLockPath): \(errText) (errno \(errCode)).")
         }
     }
 
@@ -2142,6 +2163,13 @@ func parseStringFlag(_ args: [String], _ flag: String) -> String? {
 let args = Array(CommandLine.arguments.dropFirst())
 guard let subcommand = args.first else {
     emitError(BridgeError("missing_command", "Usage: gemini-ax <status|list-models|select-model|list-conversations|search-conversations|open-conversation|read-conversation|new-chat|list-folders|attach-folder|ask|dispatch-task|task-status|respond-action|stop>"))
+}
+
+if kProcessEUID == 0 {
+    emitError(BridgeError(
+        "running_as_root",
+        "Refusing to run gemini-ax as root (sudo). macOS Accessibility permission belongs to the logged-in desktop host app (e.g., Antigravity or Terminal), and running with sudo creates root-owned temp files. Re-run without sudo."
+    ))
 }
 
 do {
