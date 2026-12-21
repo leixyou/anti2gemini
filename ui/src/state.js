@@ -30,6 +30,7 @@ export const BOARD_KIND_TONE = {
   send: "info",
   merged: "success",
   merge_conflict: "danger",
+  session_rotated: "warning",
   retry: "warning",
   stalled: "warning",
   error: "danger",
@@ -47,16 +48,17 @@ export function createInitialState() {
     swarms: [],
     selectedSwarmId: null,
     swarm: null,
+    sessionPool: null,
     serverWarning: null,
     lastSyncedAt: null,
 
     // Auto-refresh & busy states
     autoRefresh: true,
     isRefreshingState: false,
-    runningAction: null, // e.g. "poll" | "deep_check" | "kill_all" | "merge:foo" | "kill:foo" | "send:foo" | "open:foo"
+    runningAction: null, // e.g. "poll" | "deep_check" | "kill_all" | "merge:foo" | "kill:foo" | "send:foo" | "open:foo" | "reset_slot:foo" | "delete_slot:foo" | "sessions:prune"
 
     // Navigation & filters
-    primaryTab: "workers", // "workers" | "board"
+    primaryTab: "workers", // "workers" | "board" | "sessions"
     statusFilter: "all", // "all" | "active" | "attention" | "completed" | "merged" | "queued" | "issues"
     boardWorkerFilter: "all",
     boardKindFilter: "all",

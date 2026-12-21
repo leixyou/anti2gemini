@@ -11,6 +11,7 @@ import {
   renderFilterPills,
   renderWorkersSection,
   renderBoardSection,
+  renderSessionsSection,
   renderInspector,
 } from "./render.js";
 import { escapeHtml, tryCopyText } from "./utils.js";
@@ -19,6 +20,18 @@ const AUTO_REFRESH_INTERVAL_MS = 2500;
 const CONFIRM_TIMEOUT_MS = 7000;
 
 const state = createInitialState();
+
+function ensureSessionsSection() {
+  let el = document.getElementById("sessions-section");
+  if (!el) {
+    const masterPane = document.getElementById("master-pane");
+    el = document.createElement("section");
+    el.id = "sessions-section";
+    el.className = "pane-section hidden";
+    masterPane?.appendChild(el);
+  }
+  return el;
+}
 
 const els = {
   appRoot: document.getElementById("swarm-app"),
@@ -31,6 +44,7 @@ const els = {
   filterPills: document.getElementById("filter-pills"),
   workersSection: document.getElementById("workers-section"),
   boardSection: document.getElementById("board-section"),
+  sessionsSection: ensureSessionsSection(),
   inspectorPane: document.getElementById("inspector-pane"),
   inspectorHeader: document.getElementById("inspector-header"),
   inspectorSubtabs: document.getElementById("inspector-subtabs"),
@@ -49,7 +63,7 @@ let initialFallbackTimer = null;
 let requestedInitialSwarmId = null;
 
 /* ==========================================================================
-   Non-blocking Toast Notification Stack (NEVER window.alert/confirm/prompt)
+   Non-blocking Toast Notification Stack
    ========================================================================== */
 function showToast(message, tone = "info", durationMs = 4200) {
   if (!els.toastStack || !message) return;
@@ -89,16 +103,24 @@ function render() {
   patchRegion(els.progressStrip, renderProgressStrip(state));
   patchRegion(els.primaryTabs, renderPrimaryTabs(state));
 
-  // Show status filter pills on Workers tab; hide cleanly on Board tab
+  // Show status filter pills on Workers tab; hide cleanly on Board and Sessions tabs
   if (state.primaryTab === "workers") {
     els.filterPills.classList.remove("hidden");
     patchRegion(els.filterPills, renderFilterPills(state));
     els.workersSection.classList.remove("hidden");
     els.boardSection.classList.add("hidden");
+    els.sessionsSection.classList.add("hidden");
     patchRegion(els.workersSection, renderWorkersSection(state, nowMs));
+  } else if (state.primaryTab === "sessions") {
+    els.filterPills.classList.add("hidden");
+    els.workersSection.classList.add("hidden");
+    els.boardSection.classList.add("hidden");
+    els.sessionsSection.classList.remove("hidden");
+    patchRegion(els.sessionsSection, renderSessionsSection(state, nowMs));
   } else {
     els.filterPills.classList.add("hidden");
     els.workersSection.classList.add("hidden");
+    els.sessionsSection.classList.add("hidden");
     els.boardSection.classList.remove("hidden");
     renderBoardSection(els.boardSection, state, nowMs);
   }
@@ -124,6 +146,11 @@ function ingestAppStatePayload(payload, { fromUserSwitch = false } = {}) {
   }
   if ("swarm" in payload) {
     state.swarm = payload.swarm || null;
+  }
+  if ("session_pool" in payload) {
+    state.sessionPool = payload.session_pool || null;
+  } else if (fromUserSwitch) {
+    state.sessionPool = null;
   }
   if ("selected_swarm_id" in payload) {
     state.selectedSwarmId = payload.selected_swarm_id || state.swarm?.swarm_id || null;
@@ -176,6 +203,9 @@ function hasWorkerChangedOnDisk(prevW, nextW) {
     prevW.latest_response_length !== nextW.latest_response_length ||
     prevW.completed_at !== nextW.completed_at ||
     prevW.merged_at !== nextW.merged_at ||
+    prevW.slot !== nextW.slot ||
+    prevW.session_origin !== nextW.session_origin ||
+    prevW.session_turn !== nextW.session_turn ||
     (prevW.git_summary_brief?.changed_files_count || 0) !==
       (nextW.git_summary_brief?.changed_files_count || 0) ||
     (prevW.git_summary_brief?.commits_ahead || 0) !==
@@ -329,9 +359,9 @@ async function handlePollSwarm(deepCheck = false) {
   }
 }
 
-async function handleOpenInGemini(conversationId, workerName) {
+async function handleOpenInGemini(conversationId, label) {
   if (!conversationId) {
-    showToast("This worker does not have a Gemini conversation ID yet.", "warning");
+    showToast("This item does not have a Gemini conversation ID yet.", "warning");
     return;
   }
   try {
@@ -341,10 +371,140 @@ async function handleOpenInGemini(conversationId, workerName) {
     if (isError) {
       showToast(data?.error || data?.message || "Could not switch Gemini App window.", "danger");
     } else {
-      showToast(`Opened ${workerName || "conversation"} in macOS Gemini App.`, "info", 2800);
+      showToast(`Opened ${label || "conversation"} in macOS Gemini App.`, "info", 2800);
     }
   } catch (err) {
     showToast(err instanceof Error ? err.message : String(err), "danger");
+  }
+}
+
+async function handleRefreshSessionsPool({ quiet = false } = {}) {
+  const repoDir = state.sessionPool?.repo_dir || state.swarm?.repo_dir;
+  if (!bridge.isConnected() || !repoDir || state.runningAction) return;
+
+  if (!quiet) {
+    state.runningAction = "sessions:list";
+    render();
+  }
+
+  try {
+    const { isError, data } = await bridge.callTool("gemini_swarm_sessions", {
+      action: "list",
+      repo_dir: repoDir,
+    });
+    if (isError) {
+      if (!quiet) {
+        showToast(data?.error || data?.message || "Could not sync session pool.", "warning");
+      }
+    } else {
+      if (data && ("pool" in data || "session_pool" in data)) {
+        state.sessionPool = data.pool ?? data.session_pool ?? null;
+      }
+      if (!quiet) {
+        const count = state.sessionPool?.slots?.length || 0;
+        showToast(`Synced session pool (${count} slot${count === 1 ? "" : "s"}).`, "info", 2600);
+      }
+    }
+  } catch (err) {
+    if (!quiet) {
+      showToast(err instanceof Error ? err.message : String(err), "warning");
+    }
+  } finally {
+    if (!quiet) {
+      state.runningAction = null;
+    }
+    render();
+  }
+}
+
+async function handleResetSessionSlot(slot, deleteWorktree = false, explicitRepoDir = "") {
+  const repoDir = explicitRepoDir || state.sessionPool?.repo_dir || state.swarm?.repo_dir;
+  if (!repoDir || !slot || state.runningAction) return;
+
+  state.pendingConfirm = null;
+  state.runningAction = deleteWorktree ? `delete_slot:${slot}` : `reset_slot:${slot}`;
+  render();
+
+  try {
+    const { isError, data } = await bridge.callTool("gemini_swarm_sessions", {
+      action: "reset_slot",
+      repo_dir: repoDir,
+      slot,
+      delete_worktree: Boolean(deleteWorktree),
+    });
+
+    if (isError) {
+      showToast(
+        data?.error ||
+          data?.message ||
+          `Failed to ${deleteWorktree ? "delete" : "reset"} session slot '${slot}'.`,
+        "danger"
+      );
+    } else {
+      if (data && ("pool" in data || "session_pool" in data)) {
+        state.sessionPool = data.pool ?? data.session_pool ?? null;
+      }
+      if (deleteWorktree) {
+        showToast(
+          `Deleted slot '${slot}'${
+            data?.deleted_worktree !== false ? " and removed persistent worktree." : "."
+          }`,
+          "warning"
+        );
+      } else {
+        showToast(
+          `Reset chat on slot '${slot}' — next run opens a fresh chat (worktree cache preserved).`,
+          "success"
+        );
+      }
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), "danger");
+  } finally {
+    state.runningAction = null;
+    await refreshAppState({ swarmId: state.selectedSwarmId, force: true });
+  }
+}
+
+async function handlePruneExpiredSessions() {
+  const repoDir = state.sessionPool?.repo_dir || state.swarm?.repo_dir;
+  if (!repoDir || state.runningAction) return;
+
+  const ttlHours = state.swarm?.session_ttl_hours ?? 24;
+  state.pendingConfirm = null;
+  state.runningAction = "sessions:prune";
+  render();
+
+  try {
+    const { isError, data } = await bridge.callTool("gemini_swarm_sessions", {
+      action: "prune",
+      repo_dir: repoDir,
+      expired_only: true,
+      delete_worktree: true,
+      session_ttl_hours: ttlHours,
+    });
+
+    if (isError) {
+      showToast(data?.error || data?.message || "Failed to prune expired session slots.", "danger");
+    } else {
+      if (data && ("pool" in data || "session_pool" in data)) {
+        state.sessionPool = data.pool ?? data.session_pool ?? null;
+      }
+      const pruned = Array.isArray(data?.pruned_slots) ? data.pruned_slots : [];
+      const deletedWts = Array.isArray(data?.deleted_worktrees) ? data.deleted_worktrees : [];
+      const msg =
+        pruned.length > 0
+          ? `Pruned ${pruned.length} expired slot${pruned.length === 1 ? "" : "s"} (${pruned.join(
+              ", "
+            )})${deletedWts.length > 0 ? ` and removed ${deletedWts.length} worktree(s)` : ""}.`
+          : `No expired session slots older than ${ttlHours}h to prune.`;
+      showToast(msg, pruned.length > 0 ? "success" : "info");
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : String(err), "danger");
+  } finally {
+    state.runningAction = null;
+    await refreshAppState({ swarmId: state.selectedSwarmId, force: true });
   }
 }
 
@@ -658,15 +818,39 @@ els.appRoot?.addEventListener("click", async (e) => {
         void handleMergeWorker(actionEl.dataset.worker);
         return;
 
-      case "switch-primary-tab":
-        state.primaryTab = actionEl.dataset.tab === "board" ? "board" : "workers";
+      case "confirm-reset-slot":
+        e.stopPropagation();
+        void handleResetSessionSlot(
+          actionEl.dataset.slot,
+          actionEl.dataset.deleteWorktree === "true",
+          actionEl.dataset.repoDir || ""
+        );
+        return;
+
+      case "confirm-prune-sessions":
+        e.stopPropagation();
+        void handlePruneExpiredSessions();
+        return;
+
+      case "refresh-sessions-pool":
+        void handleRefreshSessionsPool({ quiet: false });
+        return;
+
+      case "switch-primary-tab": {
+        const nextTab = actionEl.dataset.tab;
+        state.primaryTab =
+          nextTab === "board" || nextTab === "sessions" ? nextTab : "workers";
         void bridge.saveViewStateSafe({
           version: 1,
           selectedSwarmId: state.selectedSwarmId,
           primaryTab: state.primaryTab,
         });
         render();
+        if (state.primaryTab === "sessions" && !state.sessionPool && state.swarm?.repo_dir) {
+          void handleRefreshSessionsPool({ quiet: true });
+        }
         return;
+      }
 
       case "set-status-filter":
         state.statusFilter = actionEl.dataset.filter || "all";
@@ -752,6 +936,7 @@ els.appRoot?.addEventListener("click", async (e) => {
       }
 
       case "copy-text": {
+        e.stopPropagation();
         const val = actionEl.dataset.copyValue || "";
         const ok = await tryCopyText(val);
         showToast(ok ? `Copied: ${val}` : val, "info", 2500);
@@ -875,7 +1060,11 @@ async function boot() {
     // Restore lightweight saved view state if provided by host
     const saved = hostContext?.viewState;
     if (saved && typeof saved === "object" && saved.version === 1) {
-      if (saved.primaryTab === "board" || saved.primaryTab === "workers") {
+      if (
+        saved.primaryTab === "board" ||
+        saved.primaryTab === "sessions" ||
+        saved.primaryTab === "workers"
+      ) {
         state.primaryTab = saved.primaryTab;
       }
       if (typeof saved.selectedSwarmId === "string" && !requestedInitialSwarmId) {

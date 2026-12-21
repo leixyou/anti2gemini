@@ -72,6 +72,41 @@ function isConfirming(state, key) {
 }
 
 /**
+ * Compact session origin badge for worker cards & inspector.
+ * Gracefully returns empty string when older swarm data lacks session_origin.
+ */
+function renderSessionOriginBadge(worker, { detailed = false } = {}) {
+  const origin = worker?.session_origin;
+  if (!origin) return "";
+
+  const slotLabel = worker.slot || worker.name || "default";
+  if (origin === "reused") {
+    const turn = worker.session_turn || 2;
+    const tip = `Reused warm Gemini conversation on slot '${slotLabel}' (turn #${turn})`;
+    return `<span class="wc-tag tag-session-reused" title="${escapeHtml(tip)}">${icons.recycle(
+      11
+    )}<span>Reused #${escapeHtml(turn)}</span></span>`;
+  }
+  if (origin === "rotated") {
+    const reason = worker.rotation_reason || "policy";
+    const tip = `Rotated to fresh chat (${reason}) on slot '${slotLabel}'`;
+    const label = detailed ? `Rotated (${reason})` : "Rotated";
+    return `<span class="wc-tag tag-session-rotated" title="${escapeHtml(tip)}">${icons.rotate(
+      11
+    )}<span>${escapeHtml(label)}</span></span>`;
+  }
+  if (origin === "fresh") {
+    const tip = worker.slot
+      ? `Started fresh Gemini conversation on slot '${slotLabel}'`
+      : "Started fresh Gemini conversation";
+    return `<span class="wc-tag tag-session-fresh" title="${escapeHtml(tip)}">${icons.sparkle(
+      11
+    )}<span>Fresh</span></span>`;
+  }
+  return "";
+}
+
+/**
  * Sync the persistent <select id="swarm-select"> without closing an actively focused menu.
  */
 export function renderSwarmSelect(selectEl, state, nowMs) {
@@ -190,6 +225,31 @@ export function renderHeaderMeta(state) {
     ? `<span class="meta-pill tone-success" title="Safe pending permissions in Gemini App are auto-approved during polling">${icons.shieldCheck()}<span>Auto-Approve: ON</span></span>`
     : `<span class="meta-pill tone-warning" title="Auto-approve disabled; workers wait for manual approval">${icons.alert(12)}<span>Auto-Approve: OFF</span></span>`;
 
+  let sessionsPill = "";
+  if (swarm.default_session_policy) {
+    const policy = String(swarm.default_session_policy);
+    const maxTasks = swarm.max_session_tasks ?? 6;
+    const ttlHours = swarm.session_ttl_hours ?? 24;
+    const persistOn =
+      typeof swarm.persistent_worktrees === "boolean"
+        ? swarm.persistent_worktrees
+        : policy !== "fresh";
+    const policyDesc =
+      policy === "auto"
+        ? "Auto session reuse enabled"
+        : policy === "reuse"
+        ? "Warm session reuse preferred"
+        : "Fresh session per task";
+    const tip = `${policyDesc} · Task rotation cap: ${maxTasks} tasks · Idle TTL: ${ttlHours}h · Persistent worktrees: ${
+      persistOn ? "ON" : "OFF"
+    } (click to open Sessions pool)`;
+    sessionsPill = `<button type="button" class="meta-pill meta-pill-clickable" data-action="switch-primary-tab" data-tab="sessions" title="${escapeHtml(
+      tip
+    )}">
+      ${icons.recycle(12)}<span>Sessions: ${escapeHtml(policy)} (${escapeHtml(`${maxTasks}t / ${ttlHours}h`)})</span>
+    </button>`;
+  }
+
   return `
     <button type="button" class="meta-pill meta-pill-clickable" data-action="copy-text" data-copy-value="${escapeHtml(
       swarm.repo_dir
@@ -208,6 +268,7 @@ export function renderHeaderMeta(state) {
     <span class="meta-pill" title="Default Gemini worker model">
       ${icons.cpu()}<strong>${escapeHtml(swarm.default_model || "Carbon 高")}</strong>
     </span>
+    ${sessionsPill}
     ${autoApprovePill}
   `;
 }
@@ -256,6 +317,7 @@ export function renderProgressStrip(state) {
 export function renderPrimaryTabs(state) {
   const workersCount = state.swarm?.workers?.length || 0;
   const boardCount = state.swarm?.board?.length || 0;
+  const sessionsCount = state.sessionPool?.slots?.length || 0;
 
   return `
     <button type="button" role="tab" aria-selected="${state.primaryTab === "workers"}" class="view-tab ${
@@ -267,6 +329,11 @@ export function renderPrimaryTabs(state) {
       state.primaryTab === "board" ? "active" : ""
     }" data-action="switch-primary-tab" data-tab="board">
       ${icons.board()}<span>Board</span><span class="tab-count">${boardCount}</span>
+    </button>
+    <button type="button" role="tab" aria-selected="${state.primaryTab === "sessions"}" class="view-tab ${
+      state.primaryTab === "sessions" ? "active" : ""
+    }" data-action="switch-primary-tab" data-tab="sessions">
+      ${icons.layers()}<span>Sessions</span><span class="tab-count">${sessionsCount}</span>
     </button>
   `;
 }
@@ -338,7 +405,7 @@ export function renderWorkersSection(state, nowMs) {
   if (allWorkers.length === 0) {
     return `<div class="empty-state">
       <h3>Swarm "${escapeHtml(state.swarm.title)}" Has No Workers Yet</h3>
-      <p>Dispatch parallel author, reader, or reviewer workers via <code>gemini_swarm_add_workers</code>.</p>
+      <p>Dispatch parallel author, reader, or reviewer workers via <code>gemini_swarm_add</code>.</p>
     </div>`;
   }
 
@@ -385,25 +452,51 @@ function renderWorkerCard(worker, state, nowMs) {
       ? "card-attention"
       : "";
 
-  // Workspace / branch pill
+  const shortBranch = worker.branch ? pathBasename(worker.branch) : "worktree";
+  const persistentSlotName = worker.slot || shortBranch;
+  const persistentTip = `Persistent worktree slot '${persistentSlotName}' (disk & node_modules caches preserved)${
+    worker.branch ? ` · branch: ${worker.branch}` : ""
+  }`;
+
+  // Workspace / branch / persistent slot pill
   let wsTag = "";
   if (worker.status === "merged" && worker.merge_commit) {
-    wsTag = `<span class="wc-tag meta-mono" title="Merged commit ${escapeHtml(worker.merge_commit)}">${icons.merge(
-      12
-    )}<span>merged @ ${escapeHtml(worker.merge_commit.slice(0, 7))}</span></span>`;
+    const mergedTag = `<span class="wc-tag meta-mono" title="Merged commit ${escapeHtml(
+      worker.merge_commit
+    )}">${icons.merge(12)}<span>merged @ ${escapeHtml(worker.merge_commit.slice(0, 7))}</span></span>`;
+    const slotTag =
+      worker.slot_persistent === true
+        ? `<span class="wc-tag tag-persistent meta-mono" title="${escapeHtml(persistentTip)}">${icons.layers(
+            11
+          )}<span>slot:${escapeHtml(persistentSlotName)}</span></span>`
+        : "";
+    wsTag = `${mergedTag}${slotTag}`;
   } else if (worker.workspace_mode === "worktree") {
-    const shortBranch = worker.branch ? pathBasename(worker.branch) : "worktree";
     const ahead = worker.git_summary_brief?.commits_ahead;
     const dirty = worker.git_summary_brief?.dirty;
     const extra = ahead ? ` +${ahead}` : dirty ? " *" : "";
-    wsTag = `<span class="wc-tag meta-mono" title="${escapeHtml(
-      worker.branch || "isolated git worktree"
-    )}">${icons.branch(12)}<span>worktree:${escapeHtml(shortBranch + extra)}</span></span>`;
+    if (worker.slot_persistent === true) {
+      wsTag = `<span class="wc-tag tag-persistent meta-mono" title="${escapeHtml(
+        persistentTip
+      )}">${icons.layers(12)}<span>slot:${escapeHtml(persistentSlotName + extra)}</span></span>`;
+    } else {
+      wsTag = `<span class="wc-tag meta-mono" title="${escapeHtml(
+        worker.branch || "isolated git worktree"
+      )}">${icons.branch(12)}<span>worktree:${escapeHtml(shortBranch + extra)}</span></span>`;
+    }
   } else {
+    const inheritSlot =
+      worker.slot_persistent === true && worker.slot
+        ? `<span class="wc-tag tag-persistent meta-mono" title="${escapeHtml(persistentTip)}">${icons.layers(
+            11
+          )}<span>slot:${escapeHtml(worker.slot)}</span></span>`
+        : "";
     wsTag = `<span class="wc-tag" title="Shared repository directory (inherit mode)">${icons.folder(
       12
-    )}<span>inherit</span></span>`;
+    )}<span>inherit</span></span>${inheritSlot}`;
   }
+
+  const sessionBadge = renderSessionOriginBadge(worker);
 
   const fileCount = countUniqueWorkerFiles(worker);
   const filesTag =
@@ -542,6 +635,7 @@ function renderWorkerCard(worker, state, nowMs) {
 
       <div class="wc-tags">
         <span class="wc-tag" title="Model">${icons.cpu(11)}<span>${escapeHtml(worker.model || "Carbon 高")}</span></span>
+        ${sessionBadge}
         ${wsTag}
         ${filesTag}
         ${approvedTag}
@@ -567,6 +661,297 @@ function renderWorkerCard(worker, state, nowMs) {
       </div>
     </article>
   `;
+}
+
+export function renderSessionsSection(state, nowMs) {
+  if (!state.initialLoaded && !state.swarm && !state.sessionPool) {
+    return `<div class="empty-state">
+      <h3>Connecting to Gemini Swarm…</h3>
+      <p>Reading project session pool and persistent worktree slots.</p>
+    </div>`;
+  }
+
+  const pool = state.sessionPool;
+  const repoDir = pool?.repo_dir || state.swarm?.repo_dir || "";
+
+  if (!repoDir) {
+    return `<div class="empty-state">
+      <h3>No Project Repository Selected</h3>
+      <p>Select or create a Swarm session above to inspect and manage its persistent Gemini conversation &amp; worktree slot pool.</p>
+    </div>`;
+  }
+
+  const slots = Array.isArray(pool?.slots) ? pool.slots : [];
+  const busyCount = slots.filter((s) => s.status === "busy").length;
+  const idleCount = Math.max(0, slots.length - busyCount);
+  const repoBase = pathBasename(repoDir);
+  const maxTasks = state.swarm?.max_session_tasks ?? 6;
+  const ttlHours = state.swarm?.session_ttl_hours ?? 24;
+  const busy = Boolean(state.runningAction);
+
+  const pruneConfirmKey = "sessions-prune-expired";
+  let pruneControl = "";
+  if (isConfirming(state, pruneConfirmKey)) {
+    pruneControl = `<span class="inline-confirm-group">
+      <button type="button" class="btn btn-sm btn-danger-solid" data-action="confirm-prune-sessions" ${
+        busy ? "disabled" : ""
+      }>
+        ${state.runningAction === "sessions:prune" ? "Pruning…" : `Confirm Prune (>${ttlHours}h)?`}
+      </button>
+      <button type="button" class="btn btn-sm" data-action="cancel-confirm">Cancel</button>
+    </span>`;
+  } else {
+    pruneControl = `<button type="button" class="btn btn-sm" data-action="ask-confirm" data-confirm-key="${pruneConfirmKey}" ${
+      busy || slots.length === 0 ? "disabled" : ""
+    } title="Prune idle session slots older than ${ttlHours}h and delete their expired worktree directories">
+      ${state.runningAction === "sessions:prune" ? `<span class="spin">${icons.refresh(12)}</span>` : icons.trash(12)}
+      <span>Prune Expired</span>
+    </button>`;
+  }
+
+  const syncBtn = `<button type="button" class="btn btn-sm" data-action="refresh-sessions-pool" ${
+    busy ? "disabled" : ""
+  } title="Sync project session pool from disk">
+    ${state.runningAction === "sessions:list" ? `<span class="spin">${icons.refresh(12)}</span>` : icons.refresh(12)}
+    <span>Sync Pool</span>
+  </button>`;
+
+  const toolbarHtml = `<div class="sessions-toolbar">
+    <div class="sessions-toolbar-meta">
+      <button type="button" class="meta-pill meta-pill-clickable" data-action="copy-text" data-copy-value="${escapeHtml(
+        repoDir
+      )}" title="${escapeHtml(repoDir)} (click to copy repo path)">
+        ${icons.folder(12)}<strong>${escapeHtml(repoBase)}</strong>
+      </button>
+      <span class="meta-pill" title="Total persistent session pool slots for this repository">
+        ${icons.layers(12)}<strong>${slots.length}</strong><span>slot${slots.length === 1 ? "" : "s"}</span>
+        <span>·</span>
+        <span class="slot-count-idle">${idleCount} idle</span>
+        <span>·</span>
+        <span class="slot-count-busy">${busyCount} busy</span>
+      </span>
+      <span class="meta-pill" title="Chats rotate automatically after ${maxTasks} tasks or ${ttlHours}h of inactivity">
+        ${icons.clock(12)}<span>Cap: ${escapeHtml(`${maxTasks} tasks / ${ttlHours}h TTL`)}</span>
+      </span>
+      ${
+        pool?.updated_at
+          ? `<span class="sessions-updated-ts" title="Pool updated at ${escapeHtml(pool.updated_at)}">Updated ${escapeHtml(
+              formatRelativeTime(pool.updated_at, nowMs)
+            )}</span>`
+          : ""
+      }
+    </div>
+    <div class="sessions-toolbar-actions">
+      ${syncBtn}
+      ${pruneControl}
+    </div>
+  </div>`;
+
+  if (slots.length === 0) {
+    return `<div class="sessions-container">
+      ${toolbarHtml}
+      <div class="empty-state">
+        <h3>No Persistent Session Slots Yet</h3>
+        <p>Session pool slots for <strong>${escapeHtml(
+          repoBase
+        )}</strong> populate automatically as Swarm workers run with <code>session_policy: "auto"</code>, preserving warm Gemini chats and <code>node_modules</code> worktree caches across waves.</p>
+      </div>
+    </div>`;
+  }
+
+  const cardsHtml = slots
+    .map((slot) => renderSessionSlotCard(slot, { state, repoDir, maxTasks, nowMs }))
+    .join("");
+
+  return `<div class="sessions-container" data-scroll-key="sessions-list">
+    ${toolbarHtml}
+    <div class="sessions-grid">${cardsHtml}</div>
+  </div>`;
+}
+
+function renderSessionSlotCard(slot, { state, repoDir, maxTasks, nowMs }) {
+  const slotId = String(slot.slot || "slot");
+  const isBusy = slot.status === "busy";
+  const runningAny = Boolean(state.runningAction);
+  const disableMutations = isBusy || runningAny || !repoDir;
+
+  // Status badge: Idle vs Busy (swarm/worker)
+  let statusBadgeHtml = "";
+  if (isBusy) {
+    const busyRef = [slot.busy_swarm_id, slot.busy_worker_name].filter(Boolean).join("/");
+    const busyLabel = busyRef ? `Busy (${busyRef})` : "Busy";
+    statusBadgeHtml = `<span class="status-badge tone-running" title="${escapeHtml(
+      busyRef ? `Actively bound to ${busyRef}` : "Slot is currently in use by an active worker"
+    )}"><span class="status-dot pulse"></span>${escapeHtml(busyLabel)}</span>`;
+  } else {
+    const idleTone = slot.conversation_id ? "tone-success" : "tone-neutral";
+    statusBadgeHtml = `<span class="status-badge ${idleTone}" title="${
+      slot.conversation_id ? "Warm idle slot ready for immediate reuse" : "Idle slot (no bound conversation)"
+    }"><span class="status-dot"></span>Idle</span>`;
+  }
+
+  // Bound Gemini conversation row
+  let convHtml = "";
+  if (slot.conversation_id) {
+    const title = slot.conversation_title || "Bound Gemini Conversation";
+    convHtml = `<div class="slot-conv-row">
+      <div class="slot-conv-info" title="${escapeHtml(`${title} (${slot.conversation_id})`)}">
+        <span class="slot-conv-title">${icons.board(12)}<span>${escapeHtml(title)}</span></span>
+        <button type="button" class="slot-id-pill meta-mono" data-action="copy-text" data-copy-value="${escapeHtml(
+          slot.conversation_id
+        )}" title="Copy conversation ID: ${escapeHtml(slot.conversation_id)}">${escapeHtml(
+          slot.conversation_id
+        )}</button>
+      </div>
+      <button type="button" class="btn btn-sm" data-action="open-gemini" data-conversation-id="${escapeHtml(
+        slot.conversation_id
+      )}" data-worker="${escapeHtml(slot.conversation_title || `slot '${slotId}'`)}" title="Open bound conversation in macOS Gemini App">
+        ${icons.external(12)}<span>Open in Gemini</span>
+      </button>
+    </div>`;
+  } else {
+    convHtml = `<div class="slot-conv-row slot-conv-unbound">
+      <span class="slot-unbound-label">${icons.sparkle(12)}<span>Unbound — next run opens fresh chat</span></span>
+    </div>`;
+  }
+
+  // Persistent worktree path chip + disk cache indicator
+  let pathChipHtml = "";
+  if (slot.workspace_dir) {
+    pathChipHtml = `<button type="button" class="slot-path-chip meta-mono" data-action="copy-text" data-copy-value="${escapeHtml(
+      slot.workspace_dir
+    )}" title="Click to copy persistent worktree path: ${escapeHtml(slot.workspace_dir)}">
+      ${icons.folder(12)}
+      <span class="slot-path-text">${escapeHtml(slot.workspace_dir)}</span>
+      ${icons.copy(11)}
+    </button>`;
+  } else {
+    const fallbackLabel =
+      slot.workspace_mode === "inherit" ? "Shared repo directory (inherit)" : "Worktree path pending first run";
+    pathChipHtml = `<span class="slot-path-muted meta-mono">${icons.folder(12)}<span>${escapeHtml(
+      fallbackLabel
+    )}</span></span>`;
+  }
+
+  const diskBadgeHtml = slot.worktree_exists
+    ? `<span class="wc-tag tag-approved" title="Persistent worktree directory exists on disk (build & node_modules caches preserved)">${icons.hardDrive(
+        11
+      )}<span>Cached on disk</span></span>`
+    : `<span class="wc-tag" title="Persistent worktree directory is not currently present on disk">${icons.hardDrive(
+        11
+      )}<span>Not created</span></span>`;
+
+  // Task usage mini-bar + last used + model pill
+  const taskCount = Math.max(0, Number(slot.task_count) || 0);
+  const cap = Math.max(1, Number(maxTasks) || 6);
+  const usagePct = Math.min(100, Math.round((taskCount / cap) * 100));
+  const barToneCls = taskCount >= cap ? "usage-fill-warn" : taskCount > 0 ? "usage-fill-info" : "";
+  const lastUsedRel = slot.last_used_at ? formatRelativeTime(slot.last_used_at, nowMs) : "never";
+
+  // 2-click inline-confirmed actions: Reset Chat & Delete Slot
+  const resetConfirmKey = `slot-reset-chat:${slotId}`;
+  const deleteConfirmKey = `slot-delete:${slotId}`;
+
+  let resetBtnHtml = "";
+  if (isConfirming(state, resetConfirmKey)) {
+    resetBtnHtml = `<span class="inline-confirm-group">
+      <button type="button" class="btn btn-sm btn-primary" data-action="confirm-reset-slot" data-slot="${escapeHtml(
+        slotId
+      )}" data-delete-worktree="false" ${disableMutations ? "disabled" : ""}>
+        ${state.runningAction === `reset_slot:${slotId}` ? "Resetting…" : "Confirm Reset?"}
+      </button>
+      <button type="button" class="btn btn-sm" data-action="cancel-confirm">Cancel</button>
+    </span>`;
+  } else {
+    resetBtnHtml = `<button type="button" class="btn btn-sm" data-action="ask-confirm" data-confirm-key="${escapeHtml(
+      resetConfirmKey
+    )}" ${disableMutations ? "disabled" : ""} title="${
+      isBusy
+        ? "Slot is currently busy"
+        : "Clear bound Gemini conversation so next task opens a fresh chat (preserves persistent worktree & node_modules cache)"
+    }">
+      ${icons.rotate(12)}<span>Reset Chat</span>
+    </button>`;
+  }
+
+  let deleteBtnHtml = "";
+  if (isConfirming(state, deleteConfirmKey)) {
+    deleteBtnHtml = `<span class="inline-confirm-group">
+      <button type="button" class="btn btn-sm btn-danger-solid" data-action="confirm-reset-slot" data-slot="${escapeHtml(
+        slotId
+      )}" data-delete-worktree="true" ${disableMutations ? "disabled" : ""}>
+        ${state.runningAction === `delete_slot:${slotId}` ? "Deleting…" : "Confirm Delete?"}
+      </button>
+      <button type="button" class="btn btn-sm" data-action="cancel-confirm">Cancel</button>
+    </span>`;
+  } else {
+    deleteBtnHtml = `<button type="button" class="btn btn-sm btn-danger" data-action="ask-confirm" data-confirm-key="${escapeHtml(
+      deleteConfirmKey
+    )}" ${disableMutations ? "disabled" : ""} title="${
+      isBusy
+        ? "Slot is currently busy"
+        : "Clear bound conversation AND delete persistent worktree directory from disk"
+    }">
+      ${icons.trash(12)}<span>Delete Slot</span>
+    </button>`;
+  }
+
+  const canInspectBusyWorker =
+    isBusy &&
+    slot.busy_worker_name &&
+    state.swarm &&
+    (!slot.busy_swarm_id || slot.busy_swarm_id === state.swarm.swarm_id) &&
+    (state.swarm.workers || []).some((w) => w.name === slot.busy_worker_name);
+
+  const inspectBusyBtn = canInspectBusyWorker
+    ? `<button type="button" class="btn btn-sm" data-action="inspect-worker" data-worker="${escapeHtml(
+        slot.busy_worker_name
+      )}" title="Inspect active worker '${escapeHtml(slot.busy_worker_name)}'">
+        ${icons.inspect(12)}<span>Inspect Worker</span>
+      </button>`
+    : "";
+
+  return `<article class="session-slot-card ${isBusy ? "slot-card-busy" : ""}">
+    <div class="slot-card-top">
+      <div class="wc-title-group">
+        <span class="wc-name" title="Slot '${escapeHtml(slotId)}'">${escapeHtml(slotId)}</span>
+        ${renderRoleBadge(slot.role)}
+      </div>
+      ${statusBadgeHtml}
+    </div>
+
+    ${convHtml}
+
+    <div class="slot-worktree-row">
+      ${pathChipHtml}
+      ${diskBadgeHtml}
+    </div>
+
+    <div class="slot-usage-row">
+      <div class="slot-usage-meter" title="Warm session turns used (${taskCount} of ${cap} before automatic chat rotation)">
+        <div class="slot-usage-track">
+          <div class="slot-usage-fill ${barToneCls}" style="width:${usagePct}%"></div>
+        </div>
+        <span class="slot-usage-label meta-mono">${taskCount} / ${cap} tasks</span>
+      </div>
+      <div class="slot-meta-pills">
+        <span class="wc-tag" title="Bound Gemini model">${icons.cpu(11)}<span>${escapeHtml(
+          slot.model || state.swarm?.default_model || "Carbon 高"
+        )}</span></span>
+        <span class="slot-last-used" title="Last used: ${escapeHtml(slot.last_used_at || "never")}">
+          ${icons.clock(11)}<span>${escapeHtml(lastUsedRel)}</span>
+        </span>
+      </div>
+    </div>
+
+    <div class="slot-card-footer">
+      <div class="slot-card-actions">
+        ${inspectBusyBtn}
+        ${resetBtnHtml}
+        ${deleteBtnHtml}
+      </div>
+    </div>
+  </article>`;
 }
 
 export function renderBoardSection(boardEl, state, nowMs) {
@@ -604,6 +989,7 @@ export function renderBoardSection(boardEl, state, nowMs) {
     "send",
     "merged",
     "merge_conflict",
+    "session_rotated",
     "retry",
     "stalled",
     "error",
@@ -744,6 +1130,32 @@ export function renderInspector(els, state, nowMs) {
       ? worker.branch || "worktree (pending)"
       : "inherit (repo root)";
 
+  const sessionMetaParts = [];
+  if (worker.slot) {
+    sessionMetaParts.push(
+      `<span class="wc-tag tag-persistent meta-mono" title="Assigned session pool slot '${escapeHtml(
+        worker.slot
+      )}'${worker.session_policy ? ` (policy: ${escapeHtml(worker.session_policy)})` : ""}">${icons.layers(
+        11
+      )}<span>Slot: ${escapeHtml(worker.slot)}</span></span>`
+    );
+  }
+  const detailedOriginBadge = renderSessionOriginBadge(worker, { detailed: true });
+  if (detailedOriginBadge) {
+    sessionMetaParts.push(detailedOriginBadge);
+  }
+  if (worker.slot_persistent === true) {
+    sessionMetaParts.push(
+      `<span class="wc-tag tag-approved" title="Persistent worktree directory & disk caches are preserved across waves">${icons.hardDrive(
+        11
+      )}<span>Persistent worktree</span></span>`
+    );
+  } else if (worker.slot_persistent === false && worker.slot) {
+    sessionMetaParts.push(
+      `<span class="wc-tag" title="Ephemeral worktree (cleaned up after merge/kill)"><span>Ephemeral worktree</span></span>`
+    );
+  }
+
   patchRegion(
     els.inspectorHeader,
     `<div class="insp-hdr-top">
@@ -772,7 +1184,12 @@ export function renderInspector(els, state, nowMs) {
           ? `<span>·</span><span>Retries: ${worker.retries}</span>`
           : ""
       }
-    </div>`
+    </div>
+    ${
+      sessionMetaParts.length > 0
+        ? `<div class="insp-session-strip">${sessionMetaParts.join("")}</div>`
+        : ""
+    }`
   );
 
   // Compute combined file count for tab badge
@@ -1226,9 +1643,18 @@ function renderInspectorFooterActions(state, swarm, worker, conflict) {
     Boolean(worker.branch) &&
     (worker.status === "completed" || Boolean(conflict));
   const canKill = worker.status !== "merged" && worker.status !== "killed";
+  const isWorkerActivelyRunning =
+    worker.status === "running" || worker.status === "needs_approval";
+  const canShowResetSlot = Boolean(worker.slot && swarm?.repo_dir && !isWorkerActivelyRunning);
+  const poolSlotEntry =
+    worker.slot && Array.isArray(state.sessionPool?.slots)
+      ? state.sessionPool.slots.find((s) => s.slot === worker.slot)
+      : null;
+  const isPoolSlotBusy = poolSlotEntry?.status === "busy";
 
   const mergeConfirmKey = `insp-merge:${worker.name}`;
   const killConfirmKey = `insp-kill:${worker.name}`;
+  const resetSlotConfirmKey = `insp-reset-slot:${worker.name}:${worker.slot || ""}`;
 
   const openBtn = `<button type="button" class="btn btn-sm" data-action="open-gemini" data-conversation-id="${escapeHtml(
     worker.conversation_id || ""
@@ -1254,6 +1680,35 @@ function renderInspectorFooterActions(state, swarm, worker, conflict) {
         mergeConfirmKey
       )}" ${busy ? "disabled" : ""}>
         ${icons.merge(12)}<span>Merge Worktree</span>
+      </button>`;
+    }
+  }
+
+  let resetSlotControl = "";
+  if (canShowResetSlot) {
+    const resetDisabled = busy || isPoolSlotBusy;
+    if (isConfirming(state, resetSlotConfirmKey)) {
+      resetSlotControl = `<span class="inline-confirm-group">
+        <button type="button" class="btn btn-sm btn-primary" data-action="confirm-reset-slot" data-slot="${escapeHtml(
+          worker.slot
+        )}" data-repo-dir="${escapeHtml(swarm.repo_dir)}" data-delete-worktree="false" ${
+          resetDisabled ? "disabled" : ""
+        }>
+          ${state.runningAction === `reset_slot:${worker.slot}` ? "Resetting…" : "Confirm Reset Chat?"}
+        </button>
+        <button type="button" class="btn btn-sm" data-action="cancel-confirm">Cancel</button>
+      </span>`;
+    } else {
+      resetSlotControl = `<button type="button" class="btn btn-sm" data-action="ask-confirm" data-confirm-key="${escapeHtml(
+        resetSlotConfirmKey
+      )}" ${resetDisabled ? "disabled" : ""} title="${
+        isPoolSlotBusy
+          ? `Slot '${escapeHtml(worker.slot)}' is currently busy`
+          : `Clear bound conversation on slot '${escapeHtml(
+              worker.slot
+            )}' so next run opens a fresh chat (preserves persistent worktree cache)`
+      }">
+        ${icons.rotate(12)}<span>Reset Slot Chat</span>
       </button>`;
     }
   }
@@ -1302,6 +1757,7 @@ function renderInspectorFooterActions(state, swarm, worker, conflict) {
     <div class="footer-btn-row">
       ${openBtn}
       ${mergeControl}
+      ${resetSlotControl}
       ${killControl}
     </div>
     ${coordinatorRow}
