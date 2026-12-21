@@ -1770,7 +1770,8 @@ final class GeminiBridge {
         conversationId: String?,
         mode: String,
         model: String?,
-        workspaceDir: String?
+        workspaceDir: String?,
+        reuseBoundWorkspace: Bool = false
     ) throws -> (
         beforeCompletedCount: Int,
         beforeLastAssistantContent: String,
@@ -1779,9 +1780,12 @@ final class GeminiBridge {
         resolvedWorkspace: String?,
         textArea: AXUIElement
     ) {
-        let effectiveMode = (workspaceDir != nil && !workspaceDir!.isEmpty) ? "assign" : mode
+        let hasWorkspace = (workspaceDir != nil && !workspaceDir!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let effectiveMode = hasWorkspace ? "assign" : mode
+        let trimmedConvId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeConvId = (trimmedConvId?.isEmpty == false) ? trimmedConvId : nil
 
-        if let convId = conversationId, !convId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let convId = activeConvId {
             _ = try openConversation(in: win, query: convId)
         } else if newChat {
             try startNewChat(in: win, mode: effectiveMode)
@@ -1796,12 +1800,66 @@ final class GeminiBridge {
             )
         }
 
-        var mountedName: String? = inspectFolderState(in: win).mountedName
+        var curFolder = inspectFolderState(in: win)
+        if reuseBoundWorkspace,
+           activeConvId != nil,
+           hasWorkspace,
+           curFolder.mountedName == nil,
+           curFolder.triggerButton == nil,
+           findModelSelector(in: win) == nil {
+            for _ in 0..<6 {
+                Thread.sleep(forTimeInterval: 0.1)
+                if findModelSelector(in: win) != nil {
+                    curFolder = inspectFolderState(in: win)
+                    break
+                }
+            }
+        }
+
+        var mountedName: String? = curFolder.mountedName
         var resolvedWorkspace: String? = nil
         if let ws = workspaceDir, !ws.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let attached = try attachFolder(in: win, directoryPath: ws)
-            mountedName = attached.mountedName
-            resolvedWorkspace = attached.resolvedPath
+            let resolvedWs = normalizeDirPath(ws)
+            let expectedName = URL(fileURLWithPath: resolvedWs).lastPathComponent
+
+            if reuseBoundWorkspace, let convId = activeConvId {
+                let mismatchError = {
+                    BridgeError(
+                        "folder_mismatch_on_reuse",
+                        "Reused conversation '\(convId)' could not mount expected workspace '\(expectedName)' (current: '\(curFolder.mountedName ?? "none")').",
+                        details: [
+                            "expected_folder": expectedName,
+                            "expected_path": resolvedWs,
+                            "mounted_folder": curFolder.mountedName ?? "",
+                        ]
+                    )
+                }
+
+                if curFolder.mountedName == expectedName {
+                    mountedName = curFolder.mountedName
+                    resolvedWorkspace = resolvedWs
+                } else if curFolder.triggerButton != nil {
+                    do {
+                        let attached = try attachFolder(in: win, directoryPath: ws)
+                        let verifiedMounted = inspectFolderState(in: win).mountedName
+                        guard attached.mountedName == expectedName && verifiedMounted == expectedName else {
+                            throw mismatchError()
+                        }
+                        mountedName = attached.mountedName
+                        resolvedWorkspace = attached.resolvedPath
+                    } catch let err as BridgeError where err.code == "folder_mismatch_on_reuse" {
+                        throw err
+                    } catch {
+                        throw mismatchError()
+                    }
+                } else {
+                    throw mismatchError()
+                }
+            } else {
+                let attached = try attachFolder(in: win, directoryPath: ws)
+                mountedName = attached.mountedName
+                resolvedWorkspace = attached.resolvedPath
+            }
         }
 
         if let m = model, !m.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1854,8 +1912,11 @@ final class GeminiBridge {
         conversationId: String?,
         mode: String,
         model: String?,
-        workspaceDir: String?
+        workspaceDir: String?,
+        reuseBoundWorkspace: Bool = false
     ) throws -> [String: Any] {
+        let hasWorkspace = (workspaceDir != nil && !workspaceDir!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let effectiveMode = hasWorkspace ? "assign" : mode
         let win = try getMainWindow(ensureOpen: true)
         // Fast: only peek at the top 3 conversations in sidebar instead of scanning all 20+
         let beforeTopConvId = listSidebarItems(in: win, autoExpand: false, maxConversations: 3)
@@ -1868,7 +1929,8 @@ final class GeminiBridge {
             conversationId: conversationId,
             mode: mode,
             model: model,
-            workspaceDir: workspaceDir
+            workspaceDir: workspaceDir,
+            reuseBoundWorkspace: reuseBoundWorkspace
         )
 
         var discoveredConvId: String? = conversationId
@@ -1901,6 +1963,10 @@ final class GeminiBridge {
         }
         if (snap["conversation_title"] as? String ?? "").isEmpty && !discoveredTitle.isEmpty {
             snap["conversation_title"] = discoveredTitle
+        }
+        let snapMode = (snap["mode"] as? String) ?? ""
+        if snapMode.isEmpty || snapMode == "unknown" || (hasWorkspace && sub.mountedName != nil) {
+            snap["mode"] = effectiveMode
         }
         if let mounted = sub.mountedName { snap["mounted_folder"] = mounted }
         if let ws = sub.resolvedWorkspace { snap["workspace_dir"] = ws }
@@ -2422,6 +2488,7 @@ do {
         let mode = (payload["mode"] as? String) ?? "assign"
         let model = payload["model"] as? String
         let workspaceDir = payload["workspace_dir"] as? String
+        let reuseBoundWorkspace = (payload["reuse_bound_workspace"] as? Bool) ?? false
 
         let lock = FileLock()
         try lock.acquire()
@@ -2432,7 +2499,8 @@ do {
             conversationId: conversationId,
             mode: mode,
             model: model,
-            workspaceDir: workspaceDir
+            workspaceDir: workspaceDir,
+            reuseBoundWorkspace: reuseBoundWorkspace
         )
         emitJSON(result)
 
