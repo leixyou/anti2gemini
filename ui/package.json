@@ -1,0 +1,17 @@
+{
+  "name": "@anti2gemini/swarm-panel-ui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Gemini-Swarm Interactive Visual Panel MCP App (SEP-1865 / Antigravity)",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
