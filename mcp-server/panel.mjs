@@ -5,7 +5,21 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { resolveUserPath } from "./lib.mjs";
-import { loadSwarm, listSwarms, readBoard, getSwarmHome } from "./swarm.mjs";
+import {
+  loadProjectPool,
+  reclaimStaleSlotLocks,
+  formatProjectPoolSummary,
+} from "./session-pool.mjs";
+import {
+  loadSwarm,
+  listSwarms,
+  readBoard,
+  getSwarmHome,
+  DEFAULT_SESSION_POLICY,
+  DEFAULT_MAX_SESSION_TASKS,
+  DEFAULT_SESSION_TTL_HOURS,
+  DEFAULT_PERSISTENT_WORKTREES,
+} from "./swarm.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -188,6 +202,12 @@ function formatWorkerForSnapshot(rawSwarm, w) {
 
   return {
     name: w.name,
+    slot: w.slot ?? null,
+    session_policy: w.session_policy ?? null,
+    slot_persistent: Boolean(w.slot_persistent),
+    session_origin: w.session_origin ?? null,
+    session_turn: Number(w.session_turn ?? 0),
+    rotation_reason: w.rotation_reason ?? null,
     role: w.role || "author",
     status: w.status || "queued",
     model: w.model || rawSwarm.default_model || "",
@@ -250,6 +270,10 @@ function formatSwarmForSnapshot(rawSwarm, boardEntries) {
     default_model: rawSwarm.default_model,
     auto_approve: Boolean(rawSwarm.auto_approve),
     stall_timeout_seconds: rawSwarm.stall_timeout_seconds,
+    default_session_policy: rawSwarm.default_session_policy ?? DEFAULT_SESSION_POLICY,
+    max_session_tasks: rawSwarm.max_session_tasks ?? DEFAULT_MAX_SESSION_TASKS,
+    session_ttl_hours: rawSwarm.session_ttl_hours ?? DEFAULT_SESSION_TTL_HOURS,
+    persistent_worktrees: rawSwarm.persistent_worktrees ?? DEFAULT_PERSISTENT_WORKTREES,
     created_at: rawSwarm.created_at,
     updated_at: rawSwarm.updated_at,
     dashboard_path: path.join(getSwarmHome(), rawSwarm.id, "dashboard.md"),
@@ -311,6 +335,7 @@ export async function buildPanelSnapshot({ swarm_id, board_since = 0, board_limi
 
   let formattedSwarm = null;
   let selectedSwarmId = null;
+  let sessionPool = null;
   if (rawSwarm) {
     selectedSwarmId = rawSwarm.id;
     const boardEntries = await readBoard(rawSwarm.id, {
@@ -318,6 +343,19 @@ export async function buildPanelSnapshot({ swarm_id, board_since = 0, board_limi
       limit: clampedLimit,
     });
     formattedSwarm = formatSwarmForSnapshot(rawSwarm, boardEntries);
+
+    if (rawSwarm.repo_dir) {
+      try {
+        const pool = await loadProjectPool(rawSwarm.repo_dir);
+        await reclaimStaleSlotLocks(pool, loadSwarm);
+        sessionPool = await formatProjectPoolSummary(pool, {
+          maxSessionTasks: rawSwarm.max_session_tasks ?? DEFAULT_MAX_SESSION_TASKS,
+          sessionTtlHours: rawSwarm.session_ttl_hours ?? DEFAULT_SESSION_TTL_HOURS,
+        });
+      } catch {
+        sessionPool = null;
+      }
+    }
   }
 
   return {
@@ -327,6 +365,7 @@ export async function buildPanelSnapshot({ swarm_id, board_since = 0, board_limi
     selected_swarm_id: selectedSwarmId,
     swarms,
     swarm: formattedSwarm,
+    session_pool: sessionPool,
   };
 }
 
@@ -340,6 +379,7 @@ export function buildCompactPanelSummary(snapshot) {
     ...(snapshot.warning ? { warning: snapshot.warning } : {}),
     selected_swarm_id: snapshot.selected_swarm_id,
     swarms_count: snapshot.swarms.length,
+    session_pool_slots: snapshot.session_pool?.slots?.length ?? 0,
     swarm: snapshot.swarm
       ? {
           swarm_id: snapshot.swarm.swarm_id,
@@ -348,9 +388,14 @@ export function buildCompactPanelSummary(snapshot) {
           base_branch: snapshot.swarm.base_branch,
           max_concurrency: snapshot.swarm.max_concurrency,
           default_model: snapshot.swarm.default_model,
+          default_session_policy: snapshot.swarm.default_session_policy,
+          persistent_worktrees: snapshot.swarm.persistent_worktrees,
           worker_counts: snapshot.swarm.worker_counts,
           workers: snapshot.swarm.workers.map((w) => ({
             name: w.name,
+            slot: w.slot,
+            session_origin: w.session_origin,
+            session_turn: w.session_turn,
             role: w.role,
             status: w.status,
             model: w.model,
@@ -493,6 +538,73 @@ function truncateDiff(rawDiff, maxDiffChars) {
   };
 }
 
+async function tryInspectMergeCommit(swarm, worker, { includeDiff, clampedMax }) {
+  if (!swarm?.is_git_repo || !worker?.merge_commit || !swarm.repo_dir || !(await directoryExists(swarm.repo_dir))) {
+    return null;
+  }
+  try {
+    const mc = worker.merge_commit;
+    let diffStat = "";
+    let changedFiles = [];
+    let rawDiff = "";
+
+    try {
+      const { stdout: statOut } = await runGit(swarm.repo_dir, ["diff", "--stat", `${mc}^1..${mc}`]);
+      diffStat = statOut.trim();
+      const { stdout: nsOut } = await runGit(swarm.repo_dir, ["diff", "--name-status", `${mc}^1..${mc}`]);
+      changedFiles = nsOut
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => {
+          const parts = l.split(/\t+/);
+          return `${(parts[0] || "M").slice(0, 1)}  ${parts[parts.length - 1] || ""}`.trimEnd();
+        });
+      if (includeDiff) {
+        const { stdout: diffOut } = await runGit(swarm.repo_dir, ["diff", `${mc}^1..${mc}`]);
+        rawDiff = diffOut;
+      }
+    } catch {
+      // Fallback for single-parent or root commits
+      const { stdout: statOut } = await runGit(swarm.repo_dir, ["show", "--stat", "--format=", mc]);
+      diffStat = statOut.trim();
+      const { stdout: nsOut } = await runGit(swarm.repo_dir, ["show", "--name-status", "--format=", mc]);
+      changedFiles = nsOut
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => {
+          const parts = l.split(/\t+/);
+          return `${(parts[0] || "M").slice(0, 1)}  ${parts[parts.length - 1] || ""}`.trimEnd();
+        });
+      if (includeDiff) {
+        const { stdout: diffOut } = await runGit(swarm.repo_dir, ["show", "--format=", mc]);
+        rawDiff = diffOut;
+      }
+    }
+
+    const bounded = includeDiff ? truncateDiff(rawDiff, clampedMax) : { diff: "", diff_truncated: false };
+
+    return {
+      available: true,
+      is_git_repo: true,
+      source: "merge_commit",
+      worktree_exists: false,
+      branch: worker.branch || swarm.base_branch || null,
+      merge_commit: mc,
+      dirty: false,
+      commits_ahead: 0,
+      changed_files_count: changedFiles.length,
+      changed_files: changedFiles.slice(0, 200),
+      diff_stat: diffStat,
+      diff: bounded.diff,
+      diff_truncated: bounded.diff_truncated,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Safely inspect live Git state for a worker without throwing when Git or the worktree is unavailable.
  */
@@ -503,8 +615,27 @@ export async function inspectLiveWorkerGit(
 ) {
   const clampedMax = Math.max(256, Math.min(300_000, Math.trunc(maxDiffChars || 60_000)));
 
-  // 1. Live worktree / workspace directory still exists on disk
-  if (swarm?.is_git_repo && worker?.workspace_dir && (await directoryExists(worker.workspace_dir))) {
+  // 1. Merged worker with a recorded merge_commit: ALWAYS inspect merge_commit FIRST!
+  //    With persistent slot worktrees, worker.workspace_dir stays on disk and gets reused by later swarms.
+  let triedMergeCommit = false;
+  if (worker?.status === "merged" && worker?.merge_commit) {
+    triedMergeCommit = true;
+    const mergedResult = await tryInspectMergeCommit(swarm, worker, { includeDiff, clampedMax });
+    if (mergedResult) {
+      return mergedResult;
+    }
+  }
+
+  // 2. Live worktree / workspace directory on disk (skip for finalized persistent slots to prevent cross-swarm diff leaks!)
+  const skipLiveWorktree =
+    (worker?.status === "killed" || worker?.status === "merged") && worker?.slot_persistent === true;
+
+  if (
+    !skipLiveWorktree &&
+    swarm?.is_git_repo &&
+    worker?.workspace_dir &&
+    (await directoryExists(worker.workspace_dir))
+  ) {
     try {
       const { stdout: branchOut } = await runGit(worker.workspace_dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
       const { stdout: statusOut } = await runGit(worker.workspace_dir, ["status", "--porcelain", "-uall"]);
@@ -649,72 +780,15 @@ export async function inspectLiveWorkerGit(
     }
   }
 
-  // 2. Worktree already cleaned up after merge, inspect merge_commit in main repo
-  if (swarm?.is_git_repo && worker?.merge_commit && swarm.repo_dir && (await directoryExists(swarm.repo_dir))) {
-    try {
-      const mc = worker.merge_commit;
-      let diffStat = "";
-      let changedFiles = [];
-      let rawDiff = "";
-
-      try {
-        const { stdout: statOut } = await runGit(swarm.repo_dir, ["diff", "--stat", `${mc}^1..${mc}`]);
-        diffStat = statOut.trim();
-        const { stdout: nsOut } = await runGit(swarm.repo_dir, ["diff", "--name-status", `${mc}^1..${mc}`]);
-        changedFiles = nsOut
-          .split("\n")
-          .map((l) => l.trim())
-          .filter(Boolean)
-          .map((l) => {
-            const parts = l.split(/\t+/);
-            return `${(parts[0] || "M").slice(0, 1)}  ${parts[parts.length - 1] || ""}`.trimEnd();
-          });
-        if (includeDiff) {
-          const { stdout: diffOut } = await runGit(swarm.repo_dir, ["diff", `${mc}^1..${mc}`]);
-          rawDiff = diffOut;
-        }
-      } catch {
-        // Fallback for single-parent or root commits
-        const { stdout: statOut } = await runGit(swarm.repo_dir, ["show", "--stat", "--format=", mc]);
-        diffStat = statOut.trim();
-        const { stdout: nsOut } = await runGit(swarm.repo_dir, ["show", "--name-status", "--format=", mc]);
-        changedFiles = nsOut
-          .split("\n")
-          .map((l) => l.trim())
-          .filter(Boolean)
-          .map((l) => {
-            const parts = l.split(/\t+/);
-            return `${(parts[0] || "M").slice(0, 1)}  ${parts[parts.length - 1] || ""}`.trimEnd();
-          });
-        if (includeDiff) {
-          const { stdout: diffOut } = await runGit(swarm.repo_dir, ["show", "--format=", mc]);
-          rawDiff = diffOut;
-        }
-      }
-
-      const bounded = includeDiff ? truncateDiff(rawDiff, clampedMax) : { diff: "", diff_truncated: false };
-
-      return {
-        available: true,
-        is_git_repo: true,
-        source: "merge_commit",
-        worktree_exists: false,
-        branch: worker.branch || swarm.base_branch || null,
-        merge_commit: mc,
-        dirty: false,
-        commits_ahead: 0,
-        changed_files_count: changedFiles.length,
-        changed_files: changedFiles.slice(0, 200),
-        diff_stat: diffStat,
-        diff: bounded.diff,
-        diff_truncated: bounded.diff_truncated,
-      };
-    } catch {
-      // Fall through to cached git_summary if merge_commit lookup failed
+  // 3. Fallback merge_commit check if not already tried above
+  if (!triedMergeCommit && worker?.merge_commit) {
+    const mergedResult = await tryInspectMergeCommit(swarm, worker, { includeDiff, clampedMax });
+    if (mergedResult) {
+      return mergedResult;
     }
   }
 
-  // 3. Cached git_summary stored in swarm.json
+  // 4. Cached git_summary stored in swarm.json
   if (worker?.git_summary) {
     const cached = worker.git_summary;
     const rawDiff = includeDiff && typeof cached.diff === "string" ? cached.diff : "";
@@ -741,7 +815,7 @@ export async function inspectLiveWorkerGit(
     };
   }
 
-  // 4. No git data available
+  // 5. No git data available
   return {
     available: false,
     is_git_repo: Boolean(swarm?.is_git_repo),

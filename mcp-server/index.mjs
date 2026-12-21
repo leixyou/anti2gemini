@@ -19,6 +19,10 @@ import {
   DEFAULT_SWARM_MODEL,
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_STALL_TIMEOUT_SECONDS,
+  DEFAULT_SESSION_POLICY,
+  DEFAULT_MAX_SESSION_TASKS,
+  DEFAULT_SESSION_TTL_HOURS,
+  DEFAULT_PERSISTENT_WORKTREES,
 } from "./swarm.mjs";
 import { registerPanelSupport } from "./panel.mjs";
 
@@ -26,7 +30,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_AX_BIN = path.resolve(__dirname, "../native/bin/gemini-ax");
 const AX_BIN = process.env.GEMINI_AX_BIN || DEFAULT_AX_BIN;
-export const SERVER_VERSION = "3.1.0";
+export const SERVER_VERSION = "3.2.0";
 
 /**
  * Execute the native macOS Accessibility bridge binary (`gemini-ax`).
@@ -122,7 +126,7 @@ function formatToolError(err) {
 }
 
 /**
- * Create and configure the `anti2gemini` MCP server (25 tools + 1 MCP App UI resource).
+ * Create and configure the `anti2gemini` MCP server (26 tools + 1 MCP App UI resource).
  */
 export function createMcpServer({ runAx = defaultRunAx } = {}) {
   const server = new McpServer({
@@ -751,7 +755,7 @@ export function createMcpServer({ runAx = defaultRunAx } = {}) {
   // 15. gemini_swarm_create
   server.tool(
     "gemini_swarm_create",
-    "Create a new Gemini-Swarm session coordinated by Antigravity and executed in parallel by Mac Gemini App workers (default model: 'Carbon 高', default max_concurrency: 3, auto_approve: true, isolated git worktrees for author workers).",
+    "Create a new Gemini-Swarm session coordinated by Antigravity and executed in parallel by Mac Gemini App workers (default model: 'Carbon 高', default max_concurrency: 3, auto_approve: true, project session pool reuse + persistent slot worktrees enabled by default).",
     {
       title: z.string().min(1).describe("Short human-readable title for this swarm (e.g. 'Parser rewrite & unit tests')."),
       repo_dir: z.string().min(1).describe("Path to the target local project/repository directory (supports ~/)."),
@@ -781,6 +785,32 @@ export function createMcpServer({ runAx = defaultRunAx } = {}) {
         .optional()
         .default(DEFAULT_STALL_TIMEOUT_SECONDS)
         .describe("Seconds without progress before marking a running worker as stalled (default: 600)."),
+      default_session_policy: z
+        .enum(["auto", "reuse", "fresh"])
+        .optional()
+        .default(DEFAULT_SESSION_POLICY)
+        .describe("Default session reuse policy for workers in this swarm ('auto', 'reuse', or 'fresh'; default: 'auto')."),
+      max_session_tasks: z
+        .number()
+        .int()
+        .min(1)
+        .max(30)
+        .optional()
+        .default(DEFAULT_MAX_SESSION_TASKS)
+        .describe("Maximum tasks executed in a bound slot conversation before automatically rotating to a fresh chat (1-30, default: 6)."),
+      session_ttl_hours: z
+        .number()
+        .int()
+        .min(1)
+        .max(720)
+        .optional()
+        .default(DEFAULT_SESSION_TTL_HOURS)
+        .describe("Idle TTL in hours before a bound slot session rotates to a fresh chat (1-720, default: 24)."),
+      persistent_worktrees: z
+        .boolean()
+        .optional()
+        .default(DEFAULT_PERSISTENT_WORKTREES)
+        .describe("Keep persistent per-slot git worktree directories on disk across waves to preserve folder permissions and build/node_modules caches (default: true)."),
     },
     async (params) => {
       try {
@@ -798,13 +828,22 @@ export function createMcpServer({ runAx = defaultRunAx } = {}) {
   // 16. gemini_swarm_add
   server.tool(
     "gemini_swarm_add",
-    "Add one or more workers to a Gemini Swarm. Author workers automatically receive isolated git worktrees & branches; reader/reviewer workers share the main repo directory. Immediately dispatches up to max_concurrency and queues the rest.",
+    "Add one or more workers to a Gemini Swarm. Author workers automatically receive isolated git worktrees & branches (reusing persistent domain slots and warm Gemini sessions when eligible); reader/reviewer workers share the main repo directory. Immediately dispatches up to max_concurrency and queues the rest.",
     {
       swarm_id: z.string().min(1).describe("Swarm ID returned by gemini_swarm_create."),
       workers: z
         .array(
           z.object({
             name: z.string().min(1).describe("Unique short worker name (e.g. 'parser', 'tests', 'reviewer')."),
+            slot: z
+              .string()
+              .min(1)
+              .optional()
+              .describe("Optional persistent session/worktree slot slug (e.g. 'backend', 'frontend', 'reviewer'); defaults to worker name."),
+            session_policy: z
+              .enum(["auto", "reuse", "fresh"])
+              .optional()
+              .describe("Session reuse policy for this worker ('auto', 'reuse', or 'fresh'); inherits swarm default_session_policy."),
             role: z
               .enum(["author", "reader", "reviewer"])
               .optional()
@@ -994,7 +1033,57 @@ export function createMcpServer({ runAx = defaultRunAx } = {}) {
     }
   );
 
-  // 22-25 + MCP App UI Resource (gemini_swarm_panel + 3 app-only tools + ui://anti2gemini/swarm-panel.html)
+  // 22. gemini_swarm_sessions
+  server.tool(
+    "gemini_swarm_sessions",
+    "Inspect or manage the project-scoped Gemini-Swarm Session Pool & Persistent Worktree Slots (list active/idle slots, reset a slot's bound conversation while keeping worktree caches, delete a slot worktree, or prune expired slots).",
+    {
+      action: z
+        .enum(["list", "reset_slot", "prune"])
+        .optional()
+        .default("list")
+        .describe("Session pool action: 'list' (default), 'reset_slot', or 'prune'."),
+      repo_dir: z
+        .string()
+        .optional()
+        .describe("Target repository path (supports ~/). Omit on list/prune to inspect across all projects."),
+      slot: z
+        .string()
+        .optional()
+        .describe("Target slot name (required when action='reset_slot')."),
+      delete_worktree: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("For reset_slot/prune: also delete persistent slot worktree directories and their cached node_modules (default: false)."),
+      expired_only: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("For prune: only prune expired idle slots (default: true)."),
+      session_ttl_hours: z
+        .number()
+        .int()
+        .min(1)
+        .max(720)
+        .optional()
+        .default(DEFAULT_SESSION_TTL_HOURS)
+        .describe("Idle TTL threshold in hours for prune (default: 24)."),
+    },
+    async (params) => {
+      try {
+        const data = await swarmManager.manageSessions(params);
+        return {
+          content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+          structuredContent: data,
+        };
+      } catch (err) {
+        return formatToolError(err);
+      }
+    }
+  );
+
+  // 23-26 + MCP App UI Resource (gemini_swarm_panel + 3 app-only tools + ui://anti2gemini/swarm-panel.html)
   registerPanelSupport(server, { runAx, formatToolError });
 
   return server;

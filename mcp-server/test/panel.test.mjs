@@ -48,14 +48,14 @@ async function connectTestClient(runAx) {
   };
 }
 
-test("MCP Server v3.1.0 registers exact 25 tools and 1 MCP App UI resource with SEP-1865 & Antigravity _meta", async () => {
+test("MCP Server v3.2.0 registers exact 26 tools and 1 MCP App UI resource with SEP-1865 & Antigravity _meta", async () => {
   const { client, close } = await connectTestClient(async () => ({ ok: true }));
   try {
-    assert.equal(SERVER_VERSION, "3.1.0");
-    assert.deepEqual(client.getServerVersion(), { name: "anti2gemini", version: "3.1.0" });
+    assert.equal(SERVER_VERSION, "3.2.0");
+    assert.deepEqual(client.getServerVersion(), { name: "anti2gemini", version: "3.2.0" });
 
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 25, `Expected exactly 25 tools, got ${tools.length}`);
+    assert.equal(tools.length, 26, `Expected exactly 26 tools, got ${tools.length}`);
 
     const expectedNames = [
       // 14 core tools
@@ -73,7 +73,7 @@ test("MCP Server v3.1.0 registers exact 25 tools and 1 MCP App UI resource with 
       "gemini_select_model",
       "gemini_new_chat",
       "gemini_stop",
-      // 7 swarm tools
+      // 8 swarm tools
       "gemini_swarm_create",
       "gemini_swarm_add",
       "gemini_swarm_poll",
@@ -81,6 +81,7 @@ test("MCP Server v3.1.0 registers exact 25 tools and 1 MCP App UI resource with 
       "gemini_swarm_merge",
       "gemini_swarm_status",
       "gemini_swarm_kill",
+      "gemini_swarm_sessions",
       // 1 entrypoint tool + 3 app-only tools
       "gemini_swarm_panel",
       "gemini_swarm_app_state",
@@ -90,6 +91,20 @@ test("MCP Server v3.1.0 registers exact 25 tools and 1 MCP App UI resource with 
     assert.deepEqual(
       tools.map((t) => t.name),
       expectedNames
+    );
+
+    const sessionsTool = tools.find((t) => t.name === "gemini_swarm_sessions");
+    assert.ok(sessionsTool, "Missing gemini_swarm_sessions tool");
+    assert.ok(!sessionsTool._meta?.ui?.visibility, "gemini_swarm_sessions must be visible to both Model and App");
+
+    // Verify gemini_swarm_add worker schema exposes slot & session_policy, NOT external conversation_id
+    const addTool = tools.find((t) => t.name === "gemini_swarm_add");
+    const workerItemProps = addTool.inputSchema?.properties?.workers?.items?.properties || {};
+    assert.ok("slot" in workerItemProps, "gemini_swarm_add worker schema should include slot");
+    assert.ok("session_policy" in workerItemProps, "gemini_swarm_add worker schema should include session_policy");
+    assert.ok(
+      !("conversation_id" in workerItemProps),
+      "gemini_swarm_add worker schema MUST NOT expose external conversation_id"
     );
 
     const panelTool = tools.find((t) => t.name === "gemini_swarm_panel");
@@ -171,7 +186,7 @@ test("loadPanelHtml and resources/read support fallback HTML and instant uncache
   }
 });
 
-test("Full panel + app tools workflow: empty state, snapshot contract, bounded previews, live_git modes, open_gemini, and structuredContent on swarm tools", async () => {
+test("Full panel + app tools workflow: empty state, session_pool & worker session telemetry, bounded previews, live_git modes, open_gemini, and gemini_swarm_sessions", async () => {
   const repoDir = await makeTempGitRepo();
   const swarmHome = await fs.mkdtemp(path.join(os.tmpdir(), "anti2gemini-panel-home-"));
   const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "anti2gemini-panel-wt-"));
@@ -256,13 +271,14 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
   const { client, close } = await connectTestClient(mockRunAx);
 
   try {
-    // 1. Empty state launch ({}) -> never errors, returns selected_swarm_id: null, swarms: [], swarm: null
+    // 1. Empty state launch ({}) -> never errors, returns selected_swarm_id: null, swarms: [], swarm: null, session_pool: null
     const emptyPanelRes = await client.callTool({ name: "gemini_swarm_panel", arguments: {} });
     assert.ok(!emptyPanelRes.isError);
     assert.equal(emptyPanelRes.structuredContent.ok, true);
     assert.equal(emptyPanelRes.structuredContent.selected_swarm_id, null);
     assert.deepEqual(emptyPanelRes.structuredContent.swarms, []);
     assert.equal(emptyPanelRes.structuredContent.swarm, null);
+    assert.equal(emptyPanelRes.structuredContent.session_pool, null);
 
     // Explicit missing swarm_id on empty state -> graceful warning, ok: true
     const missingEmptyRes = await client.callTool({
@@ -273,17 +289,24 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
     assert.equal(missingEmptyRes.structuredContent.warning, "Swarm 'sw-does-not-exist' not found");
     assert.equal(missingEmptyRes.structuredContent.selected_swarm_id, null);
     assert.equal(missingEmptyRes.structuredContent.swarm, null);
+    assert.equal(missingEmptyRes.structuredContent.session_pool, null);
 
-    // 2. Create swarm & add workers via MCP tools -> verify structuredContent on all swarm tools
+    // 2. Create swarm & add workers via MCP tools -> verify structuredContent and session policy params
     const createRes = await client.callTool({
       name: "gemini_swarm_create",
       arguments: {
         title: "Visual Panel E2E Swarm",
         repo_dir: repoDir,
         max_concurrency: 2,
+        default_session_policy: "auto",
+        max_session_tasks: 6,
+        session_ttl_hours: 24,
+        persistent_worktrees: true,
       },
     });
     assert.equal(createRes.structuredContent.ok, true);
+    assert.equal(createRes.structuredContent.default_session_policy, "auto");
+    assert.equal(createRes.structuredContent.persistent_worktrees, true);
     const swarmId = createRes.structuredContent.swarm_id;
     assert.ok(swarmId.startsWith("sw-"));
 
@@ -293,8 +316,8 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
       arguments: {
         swarm_id: swarmId,
         workers: [
-          { name: "alpha", role: "author", brief: longBrief },
-          { name: "beta", role: "author", brief: "Implement beta feature" },
+          { name: "alpha", slot: "alpha", session_policy: "auto", role: "author", brief: longBrief },
+          { name: "beta", slot: "beta", role: "author", brief: "Implement beta feature" },
           { name: "reviewer", role: "reviewer", brief: "Audit repository" },
         ],
       },
@@ -303,7 +326,7 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
     assert.equal(addRes.structuredContent.worker_counts.running, 2);
     assert.equal(addRes.structuredContent.worker_counts.queued, 1);
 
-    // 3. Verify gemini_swarm_app_state is pure disk-only (zero runAx calls!) and matches exact contract
+    // 3. Verify gemini_swarm_app_state is pure disk-only (zero runAx calls!) and exposes session_pool + worker session fields
     const callsBeforeAppState = runAxCalls.length;
     const appStateRes = await client.callTool({
       name: "gemini_swarm_app_state",
@@ -320,10 +343,22 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
     assert.equal(typeof snap.swarm.base_commit, "string");
     assert.equal(snap.swarm.max_concurrency, 2);
     assert.equal(snap.swarm.default_model, "Carbon 高");
+    assert.equal(snap.swarm.default_session_policy, "auto");
+    assert.equal(snap.swarm.max_session_tasks, 6);
+    assert.equal(snap.swarm.session_ttl_hours, 24);
+    assert.equal(snap.swarm.persistent_worktrees, true);
     assert.equal(snap.swarm.workers.length, 3);
     assert.ok(snap.swarm.board.length >= 4);
+    assert.ok(snap.session_pool, "Expected session_pool at top level of snapshot");
+    assert.equal(snap.session_pool.slots.length, 2);
 
     const alphaSnap = snap.swarm.workers.find((w) => w.name === "alpha");
+    assert.equal(alphaSnap.slot, "alpha");
+    assert.equal(alphaSnap.session_policy, "auto");
+    assert.equal(alphaSnap.slot_persistent, true);
+    assert.equal(alphaSnap.session_origin, "fresh");
+    assert.equal(alphaSnap.session_turn, 1);
+    assert.equal(alphaSnap.rotation_reason, null);
     assert.equal(alphaSnap.brief_preview.length, 320);
     assert.equal(alphaSnap.brief_length, 900);
     assert.deepEqual(alphaSnap.git_summary_brief, {
@@ -342,6 +377,7 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
     assert.equal(fallbackSnap.warning, "Swarm 'sw-unknown-999' not found");
     assert.equal(fallbackSnap.selected_swarm_id, swarmId);
     assert.equal(fallbackSnap.swarm.swarm_id, swarmId);
+    assert.ok(fallbackSnap.session_pool);
 
     // board_since & board_limit filtering
     const boardFiltered = await buildPanelSnapshot({ swarm_id: swarmId, board_since: 2, board_limit: 2 });
@@ -418,11 +454,12 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
     });
     const serializedSize = Buffer.byteLength(JSON.stringify(panelAfterPoll), "utf8");
     assert.ok(serializedSize < 250_000, `Expected panel CallToolResult << 1 MiB, got ${serializedSize} bytes`);
+    assert.ok(panelAfterPoll.structuredContent.session_pool, "gemini_swarm_panel must return session_pool");
     const alphaPostPoll = panelAfterPoll.structuredContent.swarm.workers.find((w) => w.name === "alpha");
     assert.equal(alphaPostPoll.latest_response_preview.length, 1500);
     assert.equal(alphaPostPoll.latest_response_length, 90_000);
 
-    // Merge alpha (deletes worktree, records merge_commit) -> verify live_git falls back to merge_commit!
+    // Merge alpha (persistent slot directory stays on disk, records merge_commit) -> MUST inspect merge_commit FIRST!
     const mergeRes = await client.callTool({
       name: "gemini_swarm_merge",
       arguments: { swarm_id: swarmId, worker_name: "alpha", cleanup: true },
@@ -440,7 +477,7 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
     assert.ok(detailMerged.structuredContent.worker.live_git.diff.includes("+line 2 modified"));
     assert.ok(detailMerged.structuredContent.worker.live_git.diff.includes("+# New Untracked Doc"));
 
-    // 6. Test cached fallback: complete beta, poll (caches git_summary), then kill beta (deletes worktree without merge_commit)
+    // 6. Test cached fallback on persistent slot: complete beta, poll (caches git_summary), then kill beta
     const betaSnap = panelAfterPoll.structuredContent.swarm.workers.find((w) => w.name === "beta");
     await fs.writeFile(path.join(betaSnap.workspace_dir, "beta.txt"), "beta work\n", "utf8");
     await fs.writeFile(path.join(betaSnap.workspace_dir, "tracked.txt"), "line 1\nbeta edit\n", "utf8");
@@ -464,7 +501,7 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
     });
     assert.equal(statusRes.structuredContent.ok, true);
 
-    // Kill remaining workers -> cleans up beta worktree while keeping cached git_summary
+    // Kill remaining workers -> cleans up beta slot state while keeping cached git_summary
     const killRes = await client.callTool({
       name: "gemini_swarm_kill",
       arguments: { swarm_id: swarmId, worker_name: "all", cleanup_worktree: true },
@@ -490,13 +527,42 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
       id: alphaSnap.conversation_id,
       title: `Worker ${alphaSnap.conversation_id}`,
       model: "Carbon 高",
-      mounted_folder: "alpha",
+      mounted_folder: "slot-alpha",
     });
     const lastAxCall = runAxCalls[runAxCalls.length - 1];
     assert.deepEqual(lastAxCall.args, ["open-conversation", alphaSnap.conversation_id, "--last", "1"]);
     assert.equal(lastAxCall.timeoutMs, 25_000);
 
-    // 8. Error handling for unknown worker in gemini_swarm_app_worker_detail
+    // 8. Test gemini_swarm_sessions via MCP Client (list, reset_slot, prune)
+    const listPoolRes = await client.callTool({
+      name: "gemini_swarm_sessions",
+      arguments: { action: "list", repo_dir: repoDir },
+    });
+    assert.ok(!listPoolRes.isError);
+    assert.equal(listPoolRes.structuredContent.ok, true);
+    assert.equal(listPoolRes.structuredContent.action, "list");
+    assert.ok(listPoolRes.structuredContent.pool.slots.some((s) => s.slot === "alpha" && s.conversation_id !== null));
+
+    const resetSlotRes = await client.callTool({
+      name: "gemini_swarm_sessions",
+      arguments: { action: "reset_slot", repo_dir: repoDir, slot: "beta", delete_worktree: false },
+    });
+    assert.ok(!resetSlotRes.isError);
+    assert.equal(resetSlotRes.structuredContent.ok, true);
+    assert.equal(resetSlotRes.structuredContent.action, "reset_slot");
+    const resetBeta = resetSlotRes.structuredContent.pool.slots.find((s) => s.slot === "beta");
+    assert.equal(resetBeta.conversation_id, null);
+    assert.equal(resetBeta.worktree_exists, true);
+
+    const pruneRes = await client.callTool({
+      name: "gemini_swarm_sessions",
+      arguments: { action: "prune", repo_dir: repoDir, expired_only: true, session_ttl_hours: 24 },
+    });
+    assert.ok(!pruneRes.isError);
+    assert.equal(pruneRes.structuredContent.ok, true);
+    assert.equal(pruneRes.structuredContent.action, "prune");
+
+    // 9. Error handling for unknown worker in gemini_swarm_app_worker_detail
     const unknownWorkerRes = await client.callTool({
       name: "gemini_swarm_app_worker_detail",
       arguments: { swarm_id: swarmId, worker_name: "ghost" },
@@ -504,7 +570,7 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
     assert.equal(unknownWorkerRes.isError, true);
     assert.ok(unknownWorkerRes.content[0].text.includes("Worker 'ghost' not found"));
 
-    // 9. Non-git directory worker detail -> live_git fallback { available: false, source: "none", ... }
+    // 10. Non-git directory worker detail -> live_git fallback { available: false, source: "none", ... }
     const plainDir = await fs.mkdtemp(path.join(os.tmpdir(), "anti2gemini-plain-"));
     try {
       const nonGitSwarm = await client.callTool({
@@ -546,7 +612,199 @@ test("Full panel + app tools workflow: empty state, snapshot contract, bounded p
   }
 });
 
-test("CLI stdio entrypoint starts cleanly and logs v3.1.0 banner", async () => {
+test("Merged and killed persistent-slot workers isolate historical git diffs and NEVER leak newer swarms' edits on the same slot", async () => {
+  const repoDir = await makeTempGitRepo();
+  const swarmHome = await fs.mkdtemp(path.join(os.tmpdir(), "anti2gemini-iso-home-"));
+  const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "anti2gemini-iso-wt-"));
+  const prevHome = process.env.ANTI2GEMINI_SWARM_HOME;
+  const prevWt = process.env.ANTI2GEMINI_WORKTREE_BASE;
+  process.env.ANTI2GEMINI_SWARM_HOME = swarmHome;
+  process.env.ANTI2GEMINI_WORKTREE_BASE = worktreeBase;
+
+  let nextId = 1;
+  const convStates = new Map();
+
+  const mockRunAx = async (args, opts = {}) => {
+    const cmd = args[0];
+    if (cmd === "dispatch-task") {
+      const cid = opts.stdinJson?.conversation_id || `c_iso_${nextId++}`;
+      convStates.set(cid, {
+        sidebarStatus: "running",
+        state: "running",
+        response: "Done",
+        touchedFiles: [],
+      });
+      return {
+        ok: true,
+        state: "running",
+        conversation_id: cid,
+        conversation_title: `Worker ${cid}`,
+        mounted_folder: opts.stdinJson?.workspace_dir ? path.basename(opts.stdinJson.workspace_dir) : null,
+      };
+    }
+    if (cmd === "list-conversations") {
+      return {
+        ok: true,
+        conversations: [...convStates.entries()].map(([id, st]) => ({
+          id,
+          title: `Worker ${id}`,
+          status: st.sidebarStatus,
+        })),
+      };
+    }
+    if (cmd === "task-status") {
+      const cIdx = args.indexOf("--conversation");
+      const cid = cIdx >= 0 ? args[cIdx + 1] : null;
+      const st = convStates.get(cid);
+      return {
+        ok: true,
+        state: st.state,
+        conversation_id: cid,
+        conversation_title: `Worker ${cid}`,
+        latest_response: st.response,
+        touched_files: st.touchedFiles,
+      };
+    }
+    if (cmd === "stop") {
+      return { ok: true, stopped: true };
+    }
+    throw new Error(`Unexpected mock runAx command: ${cmd}`);
+  };
+
+  const { client, close } = await connectTestClient(mockRunAx);
+
+  try {
+    // Swarm #1 runs on persistent slot 'alpha' and merges file-v1.txt into main
+    const sw1Create = await client.callTool({
+      name: "gemini_swarm_create",
+      arguments: { title: "Swarm Wave 1", repo_dir: repoDir },
+    });
+    const sw1Id = sw1Create.structuredContent.swarm_id;
+
+    const sw1Add = await client.callTool({
+      name: "gemini_swarm_add",
+      arguments: {
+        swarm_id: sw1Id,
+        workers: [{ name: "alpha", slot: "alpha", role: "author", brief: "Add file-v1.txt" }],
+      },
+    });
+    const sw1Alpha = sw1Add.structuredContent.workers[0];
+    assert.equal(sw1Alpha.slot_persistent, true);
+    assert.equal(sw1Alpha.session_origin, "fresh");
+
+    await fs.writeFile(path.join(sw1Alpha.workspace_dir, "file-v1.txt"), "wave 1 content\n", "utf8");
+    convStates.get(sw1Alpha.conversation_id).sidebarStatus = "ready";
+    convStates.get(sw1Alpha.conversation_id).state = "completed";
+    await client.callTool({ name: "gemini_swarm_poll", arguments: { swarm_id: sw1Id } });
+
+    const sw1Merge = await client.callTool({
+      name: "gemini_swarm_merge",
+      arguments: { swarm_id: sw1Id, worker_name: "alpha", cleanup: true },
+    });
+    assert.equal(sw1Merge.structuredContent.ok, true);
+    // Persistent slot directory MUST still exist on disk after merge!
+    const slotStat = await fs.stat(sw1Alpha.workspace_dir);
+    assert.equal(slotStat.isDirectory(), true);
+
+    // Swarm #2 reuses persistent slot 'alpha' and edits a DIFFERENT file 'file-v2.txt' in the SAME directory
+    const sw2Create = await client.callTool({
+      name: "gemini_swarm_create",
+      arguments: { title: "Swarm Wave 2", repo_dir: repoDir },
+    });
+    const sw2Id = sw2Create.structuredContent.swarm_id;
+
+    const sw2Add = await client.callTool({
+      name: "gemini_swarm_add",
+      arguments: {
+        swarm_id: sw2Id,
+        workers: [{ name: "alpha", slot: "alpha", role: "author", brief: "Add file-v2.txt" }],
+      },
+    });
+    const sw2Alpha = sw2Add.structuredContent.workers[0];
+    assert.equal(sw2Alpha.workspace_dir, sw1Alpha.workspace_dir, "Swarm #2 must reuse the exact persistent slot directory");
+    assert.equal(sw2Alpha.session_origin, "reused");
+    assert.equal(sw2Alpha.session_turn, 2);
+
+    await fs.writeFile(path.join(sw2Alpha.workspace_dir, "file-v2.txt"), "wave 2 secret content\n", "utf8");
+    await fs.writeFile(path.join(sw2Alpha.workspace_dir, "tracked.txt"), "line 1\nwave 2 tracked edit\n", "utf8");
+
+    // Inspect Swarm #1's merged 'alpha' worker while Swarm #2 is actively mutating the shared persistent slot directory!
+    const sw1DetailRes = await client.callTool({
+      name: "gemini_swarm_app_worker_detail",
+      arguments: { swarm_id: sw1Id, worker_name: "alpha" },
+    });
+    assert.ok(!sw1DetailRes.isError);
+    const sw1Git = sw1DetailRes.structuredContent.worker.live_git;
+    assert.equal(sw1Git.source, "merge_commit");
+    assert.ok(sw1Git.diff.includes("file-v1.txt"), "Swarm #1 diff must contain file-v1.txt");
+    assert.ok(sw1Git.diff.includes("+wave 1 content"), "Swarm #1 diff must contain wave 1 content");
+    assert.ok(!sw1Git.diff.includes("file-v2.txt"), "Swarm #1 diff MUST NOT leak Swarm #2's file-v2.txt!");
+    assert.ok(!sw1Git.diff.includes("wave 2 secret content"), "Swarm #1 diff MUST NOT leak wave 2 content!");
+    assert.ok(!sw1Git.diff.includes("wave 2 tracked edit"), "Swarm #1 diff MUST NOT leak wave 2 tracked edit!");
+
+    // Meanwhile Swarm #2's active 'alpha' worker sees live worktree changes
+    const sw2ActiveDetail = await client.callTool({
+      name: "gemini_swarm_app_worker_detail",
+      arguments: { swarm_id: sw2Id, worker_name: "alpha" },
+    });
+    assert.equal(sw2ActiveDetail.structuredContent.worker.live_git.source, "worktree");
+    assert.ok(sw2ActiveDetail.structuredContent.worker.live_git.diff.includes("file-v2.txt"));
+    assert.ok(sw2ActiveDetail.structuredContent.worker.live_git.diff.includes("+wave 2 tracked edit"));
+
+    // Complete & kill Swarm #2 (without merging), then start Swarm #3 editing file-v3.txt -> Swarm #2 killed worker must NOT leak file-v3.txt!
+    convStates.get(sw2Alpha.conversation_id).sidebarStatus = "ready";
+    convStates.get(sw2Alpha.conversation_id).state = "completed";
+    await client.callTool({ name: "gemini_swarm_poll", arguments: { swarm_id: sw2Id } });
+    await client.callTool({
+      name: "gemini_swarm_kill",
+      arguments: { swarm_id: sw2Id, worker_name: "alpha", cleanup_worktree: true },
+    });
+
+    const sw3Create = await client.callTool({
+      name: "gemini_swarm_create",
+      arguments: { title: "Swarm Wave 3", repo_dir: repoDir },
+    });
+    const sw3Id = sw3Create.structuredContent.swarm_id;
+    const sw3Add = await client.callTool({
+      name: "gemini_swarm_add",
+      arguments: {
+        swarm_id: sw3Id,
+        workers: [{ name: "alpha", slot: "alpha", role: "author", brief: "Add file-v3.txt" }],
+      },
+    });
+    const sw3Alpha = sw3Add.structuredContent.workers[0];
+    await fs.writeFile(path.join(sw3Alpha.workspace_dir, "file-v3.txt"), "wave 3 content\n", "utf8");
+    await fs.writeFile(path.join(sw3Alpha.workspace_dir, "tracked.txt"), "line 1\nwave 3 tracked edit\n", "utf8");
+
+    const sw2KilledDetail = await client.callTool({
+      name: "gemini_swarm_app_worker_detail",
+      arguments: { swarm_id: sw2Id, worker_name: "alpha" },
+    });
+    assert.equal(sw2KilledDetail.structuredContent.worker.live_git.source, "cached");
+    assert.ok(sw2KilledDetail.structuredContent.worker.live_git.changed_files.includes("?? file-v2.txt"));
+    assert.ok(sw2KilledDetail.structuredContent.worker.live_git.diff.includes("+wave 2 tracked edit"));
+    assert.ok(
+      !sw2KilledDetail.structuredContent.worker.live_git.changed_files.some((f) => f.includes("file-v3.txt")),
+      "Killed persistent-slot worker changed_files MUST NOT leak Swarm #3's file-v3.txt!"
+    );
+    assert.ok(
+      !sw2KilledDetail.structuredContent.worker.live_git.diff.includes("file-v3.txt") &&
+        !sw2KilledDetail.structuredContent.worker.live_git.diff.includes("wave 3 tracked edit"),
+      "Killed persistent-slot worker diff MUST NOT leak Swarm #3's edits!"
+    );
+  } finally {
+    await close();
+    if (prevHome === undefined) delete process.env.ANTI2GEMINI_SWARM_HOME;
+    else process.env.ANTI2GEMINI_SWARM_HOME = prevHome;
+    if (prevWt === undefined) delete process.env.ANTI2GEMINI_WORKTREE_BASE;
+    else process.env.ANTI2GEMINI_WORKTREE_BASE = prevWt;
+    await fs.rm(repoDir, { recursive: true, force: true });
+    await fs.rm(swarmHome, { recursive: true, force: true });
+    await fs.rm(worktreeBase, { recursive: true, force: true });
+  }
+});
+
+test("CLI stdio entrypoint starts cleanly and logs v3.2.0 banner", async () => {
   const indexPath = path.resolve(__dirname, "../index.mjs");
   const stderrOut = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [indexPath], {
@@ -562,7 +820,7 @@ test("CLI stdio entrypoint starts cleanly and logs v3.1.0 banner", async () => {
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
-      if (stderr.includes("[anti2gemini-mcp v3.1.0] ready")) {
+      if (stderr.includes("[anti2gemini-mcp v3.2.0] ready")) {
         clearTimeout(timer);
         child.stdin.end();
         child.kill("SIGTERM");
@@ -575,5 +833,5 @@ test("CLI stdio entrypoint starts cleanly and logs v3.1.0 banner", async () => {
     });
   });
 
-  assert.ok(stderrOut.includes("[anti2gemini-mcp v3.1.0] ready"));
+  assert.ok(stderrOut.includes("[anti2gemini-mcp v3.2.0] ready"));
 });
