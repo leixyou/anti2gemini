@@ -1763,3 +1763,320 @@ input {
   font-size: 14px;
   line-height: 1;
 }
+
+/* ==========================================================================
+   Session Reuse Badges & Project Session Pool Tab (v3.2.0)
+   ========================================================================== */
+.wc-tag.tag-session-reused {
+  background: var(--color-background-info);
+  border-color: var(--color-border-info);
+  color: var(--color-text-info);
+  font-weight: 600;
+}
+
+.wc-tag.tag-session-rotated {
+  background: var(--color-background-warning);
+  border-color: var(--color-border-warning);
+  color: var(--color-text-warning);
+  font-weight: 600;
+}
+
+.wc-tag.tag-session-fresh {
+  background: var(--color-background-tertiary);
+  border-color: var(--color-border-primary);
+  color: var(--color-text-secondary);
+}
+
+.wc-tag.tag-persistent {
+  background: var(--color-background-info);
+  border-color: var(--color-border-info);
+  color: var(--color-text-info);
+}
+
+.insp-session-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sessions-container {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sessions-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--color-background-secondary);
+  border: 1px solid var(--color-border-primary);
+}
+
+.sessions-toolbar-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sessions-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.sessions-updated-ts {
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
+
+.slot-count-idle {
+  color: var(--color-text-success);
+  font-weight: 600;
+}
+
+.slot-count-busy {
+  color: var(--accent-running);
+  font-weight: 600;
+}
+
+.sessions-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+@media (min-width: 720px) {
+  .sessions-grid {
+    grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  }
+}
+
+.session-slot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--color-border-primary);
+  background: var(--color-background-secondary);
+  min-width: 0;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.session-slot-card:hover {
+  border-color: var(--color-border-secondary);
+  box-shadow: var(--shadow-sm);
+}
+
+.session-slot-card.slot-card-busy {
+  border-color: var(--color-border-info);
+}
+
+.slot-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.slot-conv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--color-background-primary);
+  border: 1px solid var(--color-border-primary);
+  min-width: 0;
+}
+
+.slot-conv-row.slot-conv-unbound {
+  color: var(--color-text-tertiary);
+  border-style: dashed;
+}
+
+.slot-conv-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.slot-conv-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slot-id-pill {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--color-border-primary);
+  background: var(--color-background-secondary);
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slot-id-pill:hover {
+  color: var(--color-text-info);
+  border-color: var(--color-border-info);
+  background: var(--color-background-info);
+}
+
+.slot-unbound-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-style: italic;
+}
+
+.slot-worktree-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.slot-path-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--color-border-primary);
+  background: var(--color-background-primary);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.slot-path-chip:hover {
+  background: var(--color-background-tertiary);
+  border-color: var(--color-border-secondary);
+  color: var(--color-text-primary);
+}
+
+.slot-path-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  text-align: left;
+}
+
+.slot-path-muted {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--color-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slot-usage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.slot-usage-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.slot-usage-track {
+  flex: 1 1 80px;
+  max-width: 140px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-background-tertiary);
+  border: 1px solid var(--color-border-primary);
+  overflow: hidden;
+}
+
+.slot-usage-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.22s ease;
+}
+
+.slot-usage-fill.usage-fill-info {
+  background: var(--accent-running);
+}
+
+.slot-usage-fill.usage-fill-warn {
+  background: var(--color-text-warning);
+}
+
+.slot-usage-label {
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+}
+
+.slot-meta-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.slot-last-used {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
+
+.slot-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--color-border-primary);
+}
+
+.slot-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
