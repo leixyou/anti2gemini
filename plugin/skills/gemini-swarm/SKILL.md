@@ -3,10 +3,11 @@ name: gemini-swarm
 description: >-
   Run a parallel multi-worker development Swarm coordinated by Antigravity and
   executed by the native macOS Gemini App (using personal Gemini subscription
-  instead of Antigravity worker quota). Use when the user invokes /gemini-swarm
-  or asks to split a project task across multiple parallel Gemini App workers
-  with isolated git worktrees, automatic queuing, auto-approval, scheduled
-  monitoring, and verified merging.
+  instead of Antigravity worker quota), complete with an interactive MCP App
+  visual dashboard in Antigravity's side pane and sidebar. Use when the user
+  invokes /gemini-swarm or asks to split a project task across multiple parallel
+  Gemini App workers with isolated git worktrees, automatic queuing,
+  auto-approval, live visual monitoring, and verified merging.
 ---
 
 # You are the Gemini-Swarm Coordinator
@@ -24,6 +25,7 @@ work using the user's personal Gemini subscription.
 | :--- | :--- |
 | `gemini_swarm_create` | Initialize a Swarm on `repo_dir` (default: `max_concurrency: 3`, `default_model: "Carbon 高"`, `auto_approve: true`). |
 | `gemini_swarm_add` | Add workers (`author` gets an isolated `git worktree` + branch; `reader`/`reviewer` inherits `repo_dir`). Immediately dispatches up to `max_concurrency` and queues the rest. |
+| `gemini_swarm_panel` | Open or refresh the interactive Gemini-Swarm visual dashboard in Antigravity's side pane (aux_pane) or global sidebar, with live auto-refresh, worker cards, board timeline, git diffs, and interactive Poll/Send/Merge/Kill/Open-in-Gemini controls. |
 | `gemini_swarm_poll` | Low-flicker poll of all active workers (scans sidebar status flags first, auto-approves in-chat prompts, collects completed outputs + `git diff`, detects stalls, promotes queued workers, updates `dashboard.md`). |
 | `gemini_swarm_send` | Send review feedback, fixes, or upstream handoff context into an existing worker's Gemini conversation. |
 | `gemini_swarm_merge` | Auto-commit worker's worktree edits onto its branch, cleanly `--no-ff` merge into the current branch (aborting cleanly on conflict without clobbering), and clean up the temporary worktree & branch. |
@@ -60,21 +62,32 @@ work using the user's personal Gemini subscription.
      `role: "reader"` or `"reviewer"` for read-only research/audits (`inherit`).
 
 ### 3. Start Scheduled Monitoring & Live Progress Dashboard
-Immediately after dispatching the initial wave:
-1. Create/update a user-facing Markdown Artifact (`gemini_swarm_dashboard.md`)
-   summarizing the Swarm goal, worker table (role, status, model, branch,
-   conversation ID, latest progress), and recent board activity.
-2. Schedule a recurring monitor via `schedule`:
+Immediately after dispatching the initial wave (`gemini_swarm_add`):
+1. Call `gemini_swarm_panel(swarm_id=...)` to **auto-open the interactive visual
+   panel in Antigravity's side pane (`aux_pane`)** so the user gets live worker
+   cards, concurrency progress, board timeline, diffs, and interactive controls.
+2. Maintain a concise `gemini_swarm_dashboard.md` Markdown Artifact summarizing
+   the Swarm goal, worker table (role, status, model, branch, conversation ID,
+   latest progress), and recent board activity as a persisted text summary /
+   fallback alongside the primary visual panel.
+3. Schedule a recurring monitor via `schedule`:
    - `CronExpression`: `"*/2 * * * *"` (every 2 minutes; use `"*/1 * * * *"` for
      short 2–5 minute tasks).
    - `Prompt`: include the exact `swarm_id` and instruct yourself to run
      `gemini_swarm_poll(swarm_id=..., auto_retry_stalled=true)`, verify & merge
-     newly completed workers, refresh the dashboard Artifact, and cancel the
+     newly completed workers, push panel updates via `gemini_swarm_panel` on
+     major state changes, refresh `gemini_swarm_dashboard.md`, and cancel the
      schedule task once all workers finish.
-3. Briefly report the launched workers & dashboard link to the user and **end
-   your turn** so the user can chat or redirect priorities at any time.
+4. Briefly report the launched workers & live visual panel / dashboard to the
+   user and **end your turn** so the user can chat or redirect priorities at any
+   time.
 
 ### 4. On Every Poll Wakeup (`gemini_swarm_poll`)
+> **Note:** While open, the visual panel auto-refreshes from disk every ~2.5s
+> via `gemini_swarm_app_state` without extra model calls. Calling
+> `gemini_swarm_panel(swarm_id=...)` after major state changes (such as merges)
+> pushes an explicit update to the side pane.
+
 1. Run `gemini_swarm_poll(swarm_id=..., auto_retry_stalled=true)`.
    - Notice: `auto_dispatch_queued: true` automatically dispatches queued
      workers whenever a slot frees up, and `auto_approve: true` automatically
@@ -87,7 +100,9 @@ Immediately after dispatching the initial wave:
      - If tests fail or requirements are missed: call `gemini_swarm_send` with
        the exact error/review feedback so the worker fixes it in place.
      - Once verified: call `gemini_swarm_merge(swarm_id, worker_name)` to merge
-       cleanly into the current branch and remove the worktree.
+       cleanly into the current branch and remove the worktree, then call
+       `gemini_swarm_panel(swarm_id=...)` to push the updated merge state to the
+       side pane.
      - If `merge_conflict` occurs: never force-overwrite; inspect the reported
        `conflicted_files` and resolve cleanly or ask the user.
    - **If `role == "reader"` / `"reviewer"`**:
@@ -100,12 +115,15 @@ Immediately after dispatching the initial wave:
    - If `needs_attention` is non-empty (e.g. Gemini asked an open-ended
      design question with no standard approval button): inspect `pending_prompt`
      and either answer via `gemini_swarm_send` or ask the user.
-4. Refresh the live dashboard Artifact (`gemini_swarm_dashboard.md`).
+4. Refresh the concise `gemini_swarm_dashboard.md` summary Artifact as needed.
 
 ### 5. Final Verification & Teardown
 When `all_workers_finished == true` and all verified `author` workers are
 `merged`:
 1. Cancel the recurring `schedule` task with `manage_task(Action="kill")`.
 2. Run a final repo-wide build/test pass on the merged main working tree.
-3. Update the dashboard Artifact to its final completed state and present a
-   clear summary of merged commits, test results, and any auto-approved actions.
+3. Call `gemini_swarm_panel(swarm_id=...)` to push the final completed state to
+   the side pane (complementing its ~2.5s `gemini_swarm_app_state` disk
+   auto-refresh), update `gemini_swarm_dashboard.md` to its completed summary,
+   and present a clear summary of merged commits, test results, and any
+   auto-approved actions.

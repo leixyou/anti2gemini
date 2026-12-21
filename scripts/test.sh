@@ -10,8 +10,19 @@ fi
 echo "=== [1/3] Syntax & Unit Tests ==="
 node --check "$ROOT_DIR/mcp-server/lib.mjs"
 node --check "$ROOT_DIR/mcp-server/swarm.mjs"
+if [ -f "$ROOT_DIR/mcp-server/panel.mjs" ]; then
+  node --check "$ROOT_DIR/mcp-server/panel.mjs"
+fi
 node --check "$ROOT_DIR/mcp-server/index.mjs"
-node --test "$ROOT_DIR/mcp-server/test/lib.test.mjs" "$ROOT_DIR/mcp-server/test/swarm.test.mjs"
+
+TEST_FILES=(
+  "$ROOT_DIR/mcp-server/test/lib.test.mjs"
+  "$ROOT_DIR/mcp-server/test/swarm.test.mjs"
+)
+if [ -f "$ROOT_DIR/mcp-server/test/panel.test.mjs" ]; then
+  TEST_FILES+=("$ROOT_DIR/mcp-server/test/panel.test.mjs")
+fi
+node --test "${TEST_FILES[@]}"
 
 if [ "$LIVE" -eq 0 ]; then
   echo "Unit tests passed (--unit-only)."
@@ -20,14 +31,14 @@ fi
 
 echo ""
 echo "=== [2/3] Native Binary Smoke Check ==="
-if [ ! -x "$ROOT_DIR/native/bin/gemini-ax" ]; then
+if [ ! -x "$ROOT_DIR/native/bin/gemini-ax" ] || { [ -f "$ROOT_DIR/ui/package.json" ] && [ ! -f "$ROOT_DIR/ui/dist/swarm-panel.html" ]; }; then
   "$ROOT_DIR/scripts/build.sh"
 fi
 "$ROOT_DIR/native/bin/gemini-ax" status
 
 echo ""
 echo "=== [3/3] Live MCP Stdio Regression Test (Non-Destructive) ==="
-node --input-type=module - "$ROOT_DIR" <<'EOF'
+node --input-type=module - "$ROOT_DIR" <<'EOF_JS'
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -40,22 +51,76 @@ const transport = new StdioClientTransport({
   command: process.execPath,
   args: [path.join(rootDir, "mcp-server/index.mjs")],
 });
-const client = new Client({ name: "anti2gemini-regression", version: "2.1.0" });
+const client = new Client({ name: "anti2gemini-regression", version: "3.1.0" });
 await client.connect(transport);
 
 let origConvId = null;
 let origModel = null;
 
 try {
-  // 1. Verify all 21 MCP tools registered (14 core + 7 swarm)
+  // 1. Verify all 25 MCP tools registered (14 core + 7 swarm + 1 gemini_swarm_panel + 3 app-only)
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name);
-  assert.equal(names.length, 21, `Expected 21 tools, got ${names.length}: ${names.join(", ")}`);
+  assert.equal(names.length, 25, `Expected 25 tools, got ${names.length}: ${names.join(", ")}`);
   assert.ok(names.includes("gemini_search_conversations"), "Missing gemini_search_conversations");
   assert.ok(names.includes("gemini_swarm_create"), "Missing gemini_swarm_create");
   assert.ok(names.includes("gemini_swarm_poll"), "Missing gemini_swarm_poll");
   assert.ok(names.includes("gemini_swarm_merge"), "Missing gemini_swarm_merge");
-  console.log("  [PASS] 21 MCP tools registered (14 core + 7 swarm)");
+  assert.ok(names.includes("gemini_swarm_panel"), "Missing gemini_swarm_panel");
+
+  const panelTool = tools.find((t) => t.name === "gemini_swarm_panel");
+  assert.ok(panelTool, "Missing gemini_swarm_panel definition");
+  assert.equal(
+    panelTool._meta?.ui?.resourceUri,
+    "ui://anti2gemini/swarm-panel.html",
+    `Unexpected gemini_swarm_panel resourceUri: ${JSON.stringify(panelTool._meta)}`
+  );
+  const entrypoints = panelTool._meta?.["com.google.antigravity/ui"]?.entrypoints;
+  const epTypes = Array.isArray(entrypoints) ? entrypoints.map((e) => (typeof e === "string" ? e : e?.type)) : [];
+  assert.ok(
+    epTypes.includes("aux_pane") && epTypes.includes("global"),
+    `Expected gemini_swarm_panel entrypoints to include aux_pane and global, got: ${JSON.stringify(entrypoints)}`
+  );
+
+  const appOnlyTools = [
+    "gemini_swarm_app_state",
+    "gemini_swarm_app_worker_detail",
+    "gemini_swarm_app_open_gemini",
+  ];
+  for (const appToolName of appOnlyTools) {
+    const appTool = tools.find((t) => t.name === appToolName);
+    assert.ok(appTool, `Missing app-only tool: ${appToolName}`);
+    const visibility = appTool._meta?.ui?.visibility;
+    assert.ok(
+      Array.isArray(visibility) && visibility.includes("app") && !visibility.includes("model"),
+      `Expected ${appToolName} _meta.ui.visibility to contain "app" and NOT "model", got: ${JSON.stringify(visibility)}`
+    );
+  }
+  console.log("  [PASS] 25 MCP tools registered (14 core + 7 swarm + 1 panel + 3 app-only) with valid UI _meta");
+
+  // 1b. Verify MCP App resource registration, HTML bundle read, and gemini_swarm_panel call
+  const { resources } = await client.listResources();
+  const panelResource = resources.find((r) => r.uri === "ui://anti2gemini/swarm-panel.html");
+  assert.ok(panelResource, "Missing ui://anti2gemini/swarm-panel.html in listResources()");
+  assert.equal(
+    panelResource.mimeType,
+    "text/html;profile=mcp-app",
+    `Expected mimeType text/html;profile=mcp-app, got ${panelResource.mimeType}`
+  );
+  const panelReadRes = await client.readResource({ uri: "ui://anti2gemini/swarm-panel.html" });
+  const panelHtml = panelReadRes?.contents?.[0]?.text ?? "";
+  assert.ok(
+    typeof panelHtml === "string" && panelHtml.trim().length > 0,
+    "Expected non-empty HTML from readResource(ui://anti2gemini/swarm-panel.html)"
+  );
+  const panelCallRes = await client.callTool({ name: "gemini_swarm_panel", arguments: {} });
+  assert.ok(!panelCallRes.isError, panelCallRes.content?.[0]?.text ?? "gemini_swarm_panel call failed");
+  assert.equal(
+    panelCallRes.structuredContent?.ok,
+    true,
+    `Expected gemini_swarm_panel structuredContent.ok === true, got: ${JSON.stringify(panelCallRes.structuredContent)}`
+  );
+  console.log(`  [PASS] MCP App resource & gemini_swarm_panel (${panelHtml.length} chars HTML)`);
 
   // 2. Capture initial status to restore later
   const stRes = await client.callTool({ name: "gemini_status", arguments: {} });
@@ -126,4 +191,4 @@ try {
   await client.close();
 }
 console.log("ALL REGRESSION CHECKS PASSED!");
-EOF
+EOF_JS
