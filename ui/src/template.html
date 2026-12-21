@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gemini Swarm Panel</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div id="swarm-app" class="swarm-app" data-inspector-open="false">
+    <!-- Sticky Top Command Header -->
+    <header class="cmd-header" id="cmd-header">
+      <div class="cmd-top-row">
+        <div class="brand-selector-group">
+          <div class="brand-mark" title="Gemini Swarm Visual Panel">
+            <span class="brand-glyph" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"></polygon>
+                <line x1="12" y1="22" x2="12" y2="15.5"></line>
+                <polyline points="22 8.5 12 15.5 2 8.5"></polyline>
+                <polyline points="2 15.5 12 8.5 22 15.5"></polyline>
+                <line x1="12" y1="2" x2="12" y2="8.5"></line>
+              </svg>
+            </span>
+            <span class="brand-label">Swarm</span>
+          </div>
+          <div class="swarm-select-wrap">
+            <select id="swarm-select" class="swarm-select" aria-label="Select Swarm Session">
+              <option value="">Loading swarms…</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="cmd-actions" id="header-actions"></div>
+      </div>
+
+      <div class="cmd-meta-row" id="header-meta"></div>
+      <div id="warning-banner-slot"></div>
+      <div class="progress-strip" id="progress-strip"></div>
+      <div class="subbar-row">
+        <div class="view-tabs" id="primary-tabs" role="tablist" aria-label="Primary Views"></div>
+        <div class="filter-pills" id="filter-pills" role="toolbar" aria-label="Worker Status Filters"></div>
+      </div>
+    </header>
+
+    <!-- Responsive Split Workspace: Master (Workers | Board) + Detail (Worker Inspector) -->
+    <div class="workspace-split" id="workspace-split">
+      <main class="master-pane" id="master-pane">
+        <section id="workers-section" class="pane-section"></section>
+        <section id="board-section" class="pane-section hidden"></section>
+      </main>
+
+      <div class="drawer-backdrop" id="drawer-backdrop" data-action="close-inspector" aria-hidden="true"></div>
+
+      <aside class="inspector-pane" id="inspector-pane" aria-label="Worker Detail Inspector" aria-hidden="true">
+        <div class="inspector-header" id="inspector-header"></div>
+        <div class="inspector-subtabs" id="inspector-subtabs" role="tablist"></div>
+        <div class="inspector-body" id="inspector-body" data-scroll-key="inspector-body"></div>
+
+        <!-- Persistent Action Footer so draft textarea is NEVER destroyed on 2.5s auto-refresh -->
+        <footer class="inspector-footer" id="inspector-footer">
+          <form class="followup-form" id="followup-form" autocomplete="off">
+            <div class="followup-input-row">
+              <textarea
+                id="followup-textarea"
+                class="followup-textarea"
+                rows="2"
+                placeholder="Send follow-up instructions or review feedback to worker… (⌘/Ctrl+Enter)"
+              ></textarea>
+              <button type="submit" id="followup-send-btn" class="btn btn-primary followup-send-btn">
+                Send
+              </button>
+            </div>
+            <div class="followup-hint" id="followup-hint"></div>
+          </form>
+          <div class="inspector-footer-actions" id="inspector-footer-actions"></div>
+        </footer>
+      </aside>
+    </div>
+
+    <!-- Non-blocking Toast Notification Stack -->
+    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+  </div>
+
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>
