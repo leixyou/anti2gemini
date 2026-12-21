@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "bridge": {
+      "command": "node",
+      "args": ["/ABS/PATH/TO/anti2gemini/mcp-server/index.mjs"]
+    }
+  }
+}

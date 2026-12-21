@@ -1,0 +1,18 @@
+{
+  "name": "anti2gemini",
+  "displayName": "Anti2Gemini (Mac Gemini App + Swarm)",
+  "version": "3.0.0",
+  "author": {
+    "name": "leixyou",
+    "url": "https://github.com/leixyou"
+  },
+  "homepage": "https://github.com/leixyou/anti2gemini",
+  "repository": "https://github.com/leixyou/anti2gemini",
+  "logo": "assets/logo.svg",
+  "description": "Bridge Antigravity to the native macOS Gemini App via MCP tools and Accessibility automation: Q&A, long-document summarization, full-history second-brain search, single-task local coding delegation, and parallel multi-worker Gemini-Swarm orchestration with isolated git worktrees (default Carbon 高 + auto-approve).",
+  "suggestedPrompts": [
+    "用 /gemini-swarm 把当前项目的多个模块拆给 Mac 版 Gemini App 并行开发，自动验收合并",
+    "搜索我在 Gemini App 历史对话里讨论过的某个主题，并提取最近几轮要点",
+    "让 Mac 版 Gemini App 帮我总结项目里的长文档"
+  ]
+}
