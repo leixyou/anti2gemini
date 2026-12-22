@@ -1179,48 +1179,162 @@ final class GeminiBridge {
         return steps
     }
 
-    /// Select the positive approval button from pending in-chat confirmation actions, strictly excluding deny/cancel buttons.
-    func pickApproveAction(from actions: [PendingAction]) -> PendingAction? {
+    /// Select the positive approval button from pending confirmation actions, strictly excluding deny/cancel buttons.
+    /// Uses tiered priority so persistent/session-wide approvals (Tier 1) always beat standard allow/connect/authorize
+    /// buttons (Tier 2), which in turn always beat one-time allow / continue buttons (Tier 3).
+    static func pickApproveActionStatic(from actions: [PendingAction]) -> PendingAction? {
         let denyKeywords = [
-            "拒绝", "不允许", "取消", "停止", "中止", "跳过", "关闭", "删除", "否认", "撤回",
+            "拒绝", "不允许", "不同意", "取消", "停止", "中止", "跳过", "关闭", "删除", "否认", "撤回", "移除",
+            "以后再说", "暂不", "下次再说", "稍后", "放弃", "断开", "取消关联",
             "deny", "reject", "cancel", "stop", "abort", "decline", "skip", "dismiss",
-            "disallow", "block", "delete", "don't", "do not",
+            "disallow", "block", "delete", "remove", "don't", "do not",
+            "not now", "later", "never", "disconnect", "unlink", "revoke",
         ]
         let denyExact = ["否", "不", "no"]
 
         let candidates = actions.filter { act in
-            let combined = "\(act.label) \(act.description)".trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedLabel = act.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let combined = "\(trimmedLabel) \(act.description)".trimmingCharacters(in: .whitespacesAndNewlines)
             let lower = combined.lowercased()
-            if denyExact.contains(act.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            if denyExact.contains(trimmedLabel.lowercased()) {
                 return false
             }
             return !denyKeywords.contains(where: { lower.contains($0) })
         }
         guard !candidates.isEmpty else { return nil }
 
-        // Priority-ordered positive approval keywords (Chinese & English)
-        let approvePriority = [
-            "始终允许", "总是允许", "允许本次", "允许", "批准", "同意", "确认", "接受",
-            "继续", "执行", "运行", "开始", "好的", "是",
-            "always allow", "allow once", "allow", "approve", "confirm", "accept",
-            "continue", "proceed", "run", "execute", "yes", "ok", "start",
-        ]
+        let onceOnlyMarkers = ["允许一次", "允许本次", "仅本次", "allow once", "allow this time"]
+        func isOnceOnly(_ act: PendingAction) -> Bool {
+            let lower = "\(act.label) \(act.description)".lowercased()
+            return onceOnlyMarkers.contains(where: { lower.contains($0) })
+        }
 
-        // 1. Exact label match in priority order
-        for kw in approvePriority {
-            if let hit = candidates.first(where: { $0.label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(kw) == .orderedSame }) {
-                return hit
+        func matchTier(_ keywords: [String], pool: [PendingAction]) -> PendingAction? {
+            for kw in keywords {
+                if let hit = pool.first(where: {
+                    $0.label.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(kw) == .orderedSame
+                }) {
+                    return hit
+                }
+            }
+            for kw in keywords {
+                if let hit = pool.first(where: {
+                    $0.label.localizedCaseInsensitiveContains(kw) || $0.description.localizedCaseInsensitiveContains(kw)
+                }) {
+                    return hit
+                }
+            }
+            return nil
+        }
+
+        // Tier 1: Persistent / session-wide allow (exact & substring beat any one-time button)
+        let tier1Persistent = [
+            "始终允许", "总是允许", "永久允许", "本对话始终允许", "始终同意", "始终信任",
+            "允许全部", "允许所有", "全部允许",
+            "always allow", "allow always", "allow for this chat", "allow for this conversation",
+            "allow in this chat", "allow all", "always trust", "always approve",
+        ]
+        if let hit = matchTier(tier1Persistent, pool: candidates) {
+            return hit
+        }
+
+        // Tier 2: Standard allow, connect, associate, grant, authorize, approve, trust, enable (excluding once-only buttons)
+        let tier2Pool = candidates.filter { !isOnceOnly($0) }
+        let tier2Standard = [
+            "允许", "立即连接", "连接", "立即关联", "关联", "授予权限", "授予", "授权",
+            "批准", "同意", "确认", "接受", "信任", "启用", "开启",
+            "allow", "connect", "associate", "grant access", "grant", "authorize",
+            "approve", "confirm", "accept", "trust", "enable",
+        ]
+        if let hit = matchTier(tier2Standard, pool: tier2Pool) {
+            return hit
+        }
+
+        // Tier 3: One-time allow, continue, proceed, run, execute
+        let tier3OnceOrContinue = [
+            "允许本次", "允许一次", "仅本次允许", "继续", "执行", "运行", "开始", "好的", "是",
+            "allow once", "allow this time", "continue", "proceed", "run", "execute", "yes", "ok", "start",
+        ]
+        return matchTier(tier3OnceOrContinue, pool: candidates)
+    }
+
+    func pickApproveAction(from actions: [PendingAction]) -> PendingAction? {
+        return GeminiBridge.pickApproveActionStatic(from: actions)
+    }
+
+    /// Fallback scan for window-level confirmation AXSheets (e.g., extension connect or desktop permission sheets).
+    /// Strictly excludes open-panel and conversation search sheets to avoid any false clicks.
+    func extractSheetPendingActions(in win: AXUIElement) -> (actions: [PendingAction], prompt: String) {
+        var sheets: [AXUIElement] = []
+        axFindAll(win, maxDepth: 3, skipRoles: ["AXScrollBar", "AXTable", "AXOutline"], where: {
+            let role = axString($0, kAXRoleAttribute)
+            guard role == "AXSheet" else { return false }
+            let cid = axString($0, kAXIdentifierAttribute)
+            if cid == "open-panel" { return false }
+            return true
+        }, out: &sheets)
+
+        for sheet in sheets {
+            // Skip conversation search sheet or any sheet containing a search field
+            let hasSearchField = axFindFirst(sheet, maxDepth: 6, skipRoles: ["AXScrollBar"], where: {
+                let r = axString($0, kAXRoleAttribute)
+                return r == "AXSearchField" || r == "AXTextField"
+            }) != nil
+            if hasSearchField { continue }
+
+            var btns: [AXUIElement] = []
+            axFindAll(sheet, maxDepth: 8, skipRoles: ["AXScrollBar"], where: {
+                axString($0, kAXRoleAttribute) == "AXButton" && axActions($0).contains("AXPress")
+            }, out: &btns)
+
+            var actions: [PendingAction] = []
+            for btn in btns {
+                if isWidgetOrNonApprovalButton(btn) { continue }
+                let cid = axString(btn, kAXIdentifierAttribute)
+                let title = axString(btn, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                let desc = axString(btn, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = !title.isEmpty ? title : desc
+                if label.isEmpty { continue }
+                actions.append(PendingAction(
+                    index: actions.count,
+                    id: cid,
+                    label: label,
+                    description: desc,
+                    element: btn
+                ))
+            }
+
+            // Only treat the sheet as an approval dialog if it actually offers a recognizable positive approval action
+            if !actions.isEmpty && pickApproveAction(from: actions) != nil {
+                var texts: [AXUIElement] = []
+                axFindAll(sheet, maxDepth: 6, skipRoles: ["AXScrollBar"], where: {
+                    axString($0, kAXRoleAttribute) == "AXStaticText"
+                }, out: &texts)
+                let promptText = texts
+                    .map { axString($0, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+                return (actions, promptText)
             }
         }
-        // 2. Substring match in priority order
-        for kw in approvePriority {
-            if let hit = candidates.first(where: {
-                $0.label.localizedCaseInsensitiveContains(kw) || $0.description.localizedCaseInsensitiveContains(kw)
-            }) {
-                return hit
-            }
+        return ([], "")
+    }
+
+    /// Resolve pending approval actions from the active incomplete assistant turn, falling back to window AXSheet dialogs.
+    func resolvePendingActions(in win: AXUIElement, msgs: [TranscriptMessage]) -> (actions: [PendingAction], promptExcerpt: String, fromSheet: Bool) {
+        if let lastAsst = msgs.last(where: { $0.role == "assistant" }),
+           !lastAsst.completed,
+           !lastAsst.pendingActions.isEmpty {
+            let excerpt = !lastAsst.content.isEmpty
+                ? lastAsst.content
+                : lastAsst.progressSteps.joined(separator: "\n")
+            return (lastAsst.pendingActions, excerpt, false)
         }
-        return nil
+        let sheet = extractSheetPendingActions(in: win)
+        if !sheet.actions.isEmpty {
+            return (sheet.actions, sheet.prompt, true)
+        }
+        return ([], "", false)
     }
 
     func extractPendingActions(from host: AXUIElement, upToIndex endIndex: Int, skipIndices: Set<Int>) -> [PendingAction] {
@@ -1466,15 +1580,18 @@ final class GeminiBridge {
 
         let lastMsg = msgs.last
         let lastAssistant = msgs.last(where: { $0.role == "assistant" })
-        let pendingActions = lastAssistant?.pendingActions ?? []
+        let resolvedPending = resolvePendingActions(in: win, msgs: msgs)
+        let pendingActions = resolvedPending.actions
         let progressSteps = lastAssistant?.progressSteps ?? []
         let touchedFiles = lastAssistant?.touchedFiles ?? []
 
         let state: String
-        if generating {
-            state = pendingActions.isEmpty ? "running" : "needs_approval"
+        if !pendingActions.isEmpty {
+            state = "needs_approval"
+        } else if generating {
+            state = "running"
         } else if let la = lastAssistant, !la.completed {
-            state = !pendingActions.isEmpty ? "needs_approval" : "waiting_for_input"
+            state = "waiting_for_input"
         } else if lastMsg?.role == "user" {
             state = "running"
         } else if let la = lastAssistant, la.completed {
@@ -1504,7 +1621,10 @@ final class GeminiBridge {
         if let mounted = folderState.mountedName { out["mounted_folder"] = mounted }
         if let thinking = lastAssistant?.thinkingSummary { out["thinking_summary"] = thinking }
         if state == "needs_approval" || state == "waiting_for_input" {
-            out["pending_prompt"] = lastAssistant?.content ?? progressSteps.joined(separator: "\n")
+            let fallbackPrompt = !resolvedPending.promptExcerpt.isEmpty
+                ? resolvedPending.promptExcerpt
+                : (lastAssistant?.content ?? progressSteps.joined(separator: "\n"))
+            out["pending_prompt"] = fallbackPrompt
         }
         return out
     }
@@ -2020,16 +2140,18 @@ final class GeminiBridge {
             let completedAssistants = msgs.filter { $0.role == "assistant" && $0.completed }
             let userMsgs = msgs.filter { $0.role == "user" }
 
-            if let lastAsst = msgs.last(where: { $0.role == "assistant" }), !lastAsst.completed, !lastAsst.pendingActions.isEmpty {
+            let pending = resolvePendingActions(in: win, msgs: msgs)
+            if !pending.actions.isEmpty {
                 approvalTicks += 1
                 if approvalTicks >= 2 {
                     if autoApprove && autoApprovedActions.count < maxAutoApprovals,
-                       let approveBtn = pickApproveAction(from: lastAsst.pendingActions) {
+                       let approveBtn = pickApproveAction(from: pending.actions) {
                         axPress(approveBtn.element)
                         autoApprovedActions.append([
                             "label": approveBtn.label,
                             "description": approveBtn.description,
-                            "prompt_excerpt": String(lastAsst.content.prefix(200)),
+                            "prompt_excerpt": String(pending.promptExcerpt.prefix(200)),
+                            "source": pending.fromSheet ? "sheet" : "chat",
                         ])
                         approvalTicks = 0
                         stableTicks = 0
@@ -2137,7 +2259,7 @@ final class GeminiBridge {
 
         if let label = buttonLabel, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let msgs = readTranscript(in: win)
-            let actions = msgs.last(where: { $0.role == "assistant" })?.pendingActions ?? []
+            let actions = resolvePendingActions(in: win, msgs: msgs).actions
             guard let target = actions.first(where: {
                 $0.label.caseInsensitiveCompare(label) == .orderedSame ||
                 $0.label.localizedCaseInsensitiveContains(label) ||
@@ -2158,7 +2280,7 @@ final class GeminiBridge {
 
         if let idx = buttonIndex {
             let msgs = readTranscript(in: win)
-            let actions = msgs.last(where: { $0.role == "assistant" })?.pendingActions ?? []
+            let actions = resolvePendingActions(in: win, msgs: msgs).actions
             guard idx >= 0 && idx < actions.count else {
                 throw BridgeError(
                     "action_index_out_of_range",
@@ -2550,23 +2672,30 @@ do {
 
         var autoApprovedActions: [[String: Any]] = []
         let maxAutoApprovals = 25
+        var lastAutoApprovedSignature: String? = nil
 
-        func tryAutoApproveIfPending(in win: AXUIElement) -> Bool {
-            guard autoApprove && autoApprovedActions.count < maxAutoApprovals else { return false }
+        func tryAutoApproveIfPending(in win: AXUIElement, allowSameSignature: Bool = true) -> (approved: Bool, signature: String?) {
+            guard autoApprove && autoApprovedActions.count < maxAutoApprovals else { return (false, nil) }
             let msgs = bridge.readTranscript(in: win)
-            guard let lastAsst = msgs.last(where: { $0.role == "assistant" }),
-                  !lastAsst.completed,
-                  !lastAsst.pendingActions.isEmpty,
-                  let approveBtn = bridge.pickApproveAction(from: lastAsst.pendingActions) else {
-                return false
+            let pending = bridge.resolvePendingActions(in: win, msgs: msgs)
+            guard !pending.actions.isEmpty,
+                  let approveBtn = bridge.pickApproveAction(from: pending.actions) else {
+                return (false, nil)
+            }
+            let excerpt = String(pending.promptExcerpt.prefix(200))
+            let signature = "\(pending.fromSheet ? "sheet" : "chat")|\(approveBtn.label)|\(excerpt)"
+            if !allowSameSignature && signature == lastAutoApprovedSignature {
+                return (false, signature)
             }
             axPress(approveBtn.element)
+            lastAutoApprovedSignature = signature
             autoApprovedActions.append([
                 "label": approveBtn.label,
                 "description": approveBtn.description,
-                "prompt_excerpt": String(lastAsst.content.prefix(200)),
+                "prompt_excerpt": excerpt,
+                "source": pending.fromSheet ? "sheet" : "chat",
             ])
-            return true
+            return (true, signature)
         }
 
         if waitSeconds > 0 {
@@ -2586,7 +2715,7 @@ do {
                     let snap = bridge.inspectTaskSnapshot(in: win, allowClipboardFallback: false, resolveConversationId: false)
                     let st = (snap["state"] as? String) ?? "idle"
                     if st == "needs_approval" {
-                        if tryAutoApproveIfPending(in: win) {
+                        if tryAutoApproveIfPending(in: win).approved {
                             didApprove = true
                             completedTicks = 0
                         } else {
@@ -2618,14 +2747,23 @@ do {
                 Thread.sleep(forTimeInterval: didApprove ? 1.0 : 0.6)
             }
         } else {
-            // Single-shot status check: also auto-approve immediately if currently paused on an approval card
-            var didApprove = false
-            try lock.withLock {
-                let win = try bridge.getMainWindow(ensureOpen: true)
-                didApprove = tryAutoApproveIfPending(in: win)
-            }
-            if didApprove {
-                Thread.sleep(forTimeInterval: 0.8)
+            // Single-shot status check: auto-approve chained confirmation cards (e.g., Connect -> Allow) in one poll cycle.
+            let maxChainedSteps = 4
+            for step in 0..<maxChainedSteps {
+                var res: (approved: Bool, signature: String?) = (false, nil)
+                try lock.withLock {
+                    let win = try bridge.getMainWindow(ensureOpen: true)
+                    res = tryAutoApproveIfPending(in: win, allowSameSignature: step == 0)
+                }
+                if res.approved {
+                    Thread.sleep(forTimeInterval: 1.2)
+                } else {
+                    if step > 0 && res.signature != nil {
+                        // Same card still dismissing after click; give UI one brief settle window before snapshotting.
+                        Thread.sleep(forTimeInterval: 0.6)
+                    }
+                    break
+                }
             }
         }
 
@@ -2705,6 +2843,44 @@ do {
             autoApprove: autoApprove
         )
         emitJSON(result)
+
+    case "self-test-approval":
+        let dummy = AXUIElementCreateSystemWide()
+        func makeActions(_ labels: [String]) -> [GeminiBridge.PendingAction] {
+            return labels.enumerated().map { idx, lbl in
+                GeminiBridge.PendingAction(index: idx, id: "btn_\(idx)", label: lbl, description: lbl, element: dummy)
+            }
+        }
+        let cases: [(name: String, buttons: [String], expected: String?)] = [
+            ("zh_persistent_over_once", ["拒绝", "允许一次", "始终允许此对话"], "始终允许此对话"),
+            ("en_persistent_over_once", ["Deny", "Allow once", "Allow for this chat"], "Allow for this chat"),
+            ("zh_standard_allow_over_once", ["拒绝", "允许一次", "允许"], "允许"),
+            ("zh_once_only_fallback", ["拒绝", "允许一次"], "允许一次"),
+            ("zh_later_vs_continue", ["以后再说", "继续"], "继续"),
+            ("zh_connect_extension", ["以后再说", "连接"], "连接"),
+            ("zh_associate_folder", ["暂不", "关联"], "关联"),
+            ("zh_grant_permission", ["取消", "授予权限"], "授予权限"),
+            ("en_not_now_vs_connect", ["Not now", "Connect"], "Connect"),
+            ("en_authorize", ["Cancel", "Authorize"], "Authorize"),
+            ("never_click_delete", ["取消", "删除"], nil),
+            ("never_click_dismiss_or_later", ["以后再说", "关闭"], nil),
+        ]
+        var failures: [[String: Any]] = []
+        for tc in cases {
+            let picked = GeminiBridge.pickApproveActionStatic(from: makeActions(tc.buttons))?.label
+            if picked != tc.expected {
+                failures.append([
+                    "case": tc.name,
+                    "buttons": tc.buttons,
+                    "expected": tc.expected ?? "<nil>",
+                    "actual": picked ?? "<nil>",
+                ])
+            }
+        }
+        if !failures.isEmpty {
+            emitError(BridgeError("self_test_failed", "Approval picker self-test failed (\(failures.count)/\(cases.count) failures).", details: ["failures": failures]))
+        }
+        emitJSON(["ok": true, "passed": cases.count, "total": cases.count])
 
     default:
         emitError(BridgeError("unknown_command", "Unknown subcommand: \(subcommand)"))

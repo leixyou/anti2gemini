@@ -40,6 +40,7 @@ echo "=== [2/3] Native Binary Smoke Check ==="
 if [ ! -x "$ROOT_DIR/native/bin/gemini-ax" ] || { [ -f "$ROOT_DIR/ui/package.json" ] && [ ! -f "$ROOT_DIR/ui/dist/swarm-panel.html" ]; }; then
   "$ROOT_DIR/scripts/build.sh"
 fi
+"$ROOT_DIR/native/bin/gemini-ax" self-test-approval
 "$ROOT_DIR/native/bin/gemini-ax" status
 
 echo ""
