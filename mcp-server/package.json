@@ -1,6 +1,6 @@
 {
   "name": "anti2gemini-mcp-server",
-  "version": "3.0.0",
+  "version": "3.2.0",
   "description": "MCP server bridging Antigravity to the native macOS Gemini App via macOS Accessibility API",
   "license": "MIT",
   "author": "leixyou",
@@ -25,7 +25,7 @@
   },
   "scripts": {
     "start": "node index.mjs",
-    "test": "node --test test/lib.test.mjs test/swarm.test.mjs"
+    "test": "node --test test/lib.test.mjs test/swarm.test.mjs test/session-pool.test.mjs test/panel.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
