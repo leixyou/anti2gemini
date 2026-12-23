@@ -8,6 +8,7 @@
   <strong>Bridge Google Antigravity ↔ Native macOS Gemini App via MCP, Accessibility &amp; Interactive MCP App Panel</strong><br/>
   将 Antigravity 与原生 macOS 版 <code>Gemini.app</code> 桥接起来——复用个人 Gemini 订阅额度进行问答、长文总结、全历史第二大脑检索、单任务本地项目开发，以及带<strong>项目会话池（Session Pool）、持久化 Worktree 槽位</strong>与<strong>交互式可视化监控面板</strong>的多 Worker <strong>Gemini-Swarm</strong> 并行开发。
 </p>
+<img width="1294" height="705" alt="image" src="https://github.com/user-attachments/assets/2a00f386-4c7e-4bd7-96dc-62b4621b8148" />
 
 <p align="center">
   中文文档 | <a href="README_EN.md">English</a>
