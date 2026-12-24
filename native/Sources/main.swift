@@ -709,6 +709,67 @@ final class GeminiBridge {
         return (stateBefore.mountedName, list)
     }
 
+    /// Locate macOS NSOpenPanel across both top-level app windows and sheets attached to the main window.
+    func findOpenPanel(in win: AXUIElement) -> AXUIElement? {
+        let wins = (axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        if let p = wins.first(where: { axString($0, kAXIdentifierAttribute) == "open-panel" }) {
+            return p
+        }
+        if let sheets = axAttr(win, "AXSheets") as? [AXUIElement],
+           let p = sheets.first(where: { axString($0, kAXIdentifierAttribute) == "open-panel" }) {
+            return p
+        }
+        return axFindFirst(win, maxDepth: 4, skipRoles: ["AXScrollBar", "AXTable", "AXOutline"], where: {
+            axString($0, kAXIdentifierAttribute) == "open-panel"
+        })
+    }
+
+    /// Cleanly dismiss any lingering NSOpenPanel left behind by an earlier interrupted attempt.
+    func dismissStaleOpenPanel(in win: AXUIElement) {
+        guard let panel = findOpenPanel(in: win) else { return }
+        if axFindFirst(panel, maxDepth: 6, skipRoles: kPanelSkipRoles, where: {
+            axString($0, kAXIdentifierAttribute) == "GoToWindow"
+        }) != nil {
+            sendEscapeToPid()
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        if let cancel = axFindFirst(panel, maxDepth: 8, skipRoles: kPanelSkipRoles, where: {
+            axString($0, kAXIdentifierAttribute) == "CancelButton"
+        }) {
+            axPress(cancel)
+        } else {
+            sendEscapeToPid()
+        }
+        for _ in 0..<15 {
+            Thread.sleep(forTimeInterval: 0.1)
+            if findOpenPanel(in: win) == nil { break }
+        }
+    }
+
+    /// Detect and auto-approve Gemini.app folder-access modal dialogs
+    /// (e.g. "要允许 Gemini 访问 “<folder>” 中的文件吗？" / "Allow Gemini to access files in ...").
+    @discardableResult
+    func autoApproveFolderAccessDialog(in win: AXUIElement) -> Bool {
+        var approvedAny = false
+        for _ in 0..<2 {
+            let sheet = extractSheetPendingActions(in: win)
+            guard !sheet.actions.isEmpty,
+                  let approveBtn = pickApproveAction(from: sheet.actions) else {
+                break
+            }
+            axPress(approveBtn.element)
+            approvedAny = true
+            // Wait briefly for the modal alert/sheet to dismiss cleanly
+            for _ in 0..<18 {
+                Thread.sleep(forTimeInterval: 0.12)
+                if extractSheetPendingActions(in: win).actions.isEmpty {
+                    break
+                }
+            }
+        }
+        return approvedAny
+    }
+
     func attachFolder(in win: AXUIElement, directoryPath: String) throws -> (mountedName: String, resolvedPath: String, viaSavedMenu: Bool) {
         let resolved = normalizeDirPath(directoryPath)
         var isDir: ObjCBool = false
@@ -717,46 +778,93 @@ final class GeminiBridge {
         }
         let expectedName = URL(fileURLWithPath: resolved).lastPathComponent
 
+        // Pre-flight: clear any lingering folder-access confirmation modal or stale open-panel before opening menu
+        _ = autoApproveFolderAccessDialog(in: win)
+        dismissStaleOpenPanel(in: win)
+
         try ensureChatView(in: win, preferMode: "assign")
 
-        let (_, savedItems, addButton) = try openFolderMenu(in: win)
+        let (_, savedItems, initialAddButton) = try openFolderMenu(in: win)
 
         // Fast path: folder is already registered in Gemini's saved folder menu
         if let match = savedItems.first(where: { $0.normalizedPath == resolved }) {
             DispatchQueue.global(qos: .userInteractive).async {
                 _ = axPress(match.element)
             }
-            for _ in 0..<25 {
+            for _ in 0..<30 {
                 Thread.sleep(forTimeInterval: 0.12)
+                _ = autoApproveFolderAccessDialog(in: win)
                 let st = inspectFolderState(in: win)
                 if st.mountedName == match.name || st.mountedName == expectedName {
                     return (st.mountedName ?? expectedName, resolved, true)
                 }
             }
+            _ = autoApproveFolderAccessDialog(in: win)
             let st = inspectFolderState(in: win)
             return (st.mountedName ?? expectedName, resolved, true)
         }
 
-        // Slow path: brand-new folder via NSOpenPanel
-        guard let addBtn = addButton else {
+        // Slow path: brand-new folder via NSOpenPanel (with 1 automatic retry to eliminate transient open_panel_timeout)
+        guard var addBtn = initialAddButton else {
             sendEscapeToPid()
             throw BridgeError("add_folder_button_not_found", "Could not find 'Add new folder…' item in Gemini folder menu.")
         }
 
-        DispatchQueue.global(qos: .userInteractive).async {
-            _ = axPress(addBtn)
-        }
-
         var openPanel: AXUIElement?
-        for _ in 0..<35 {
-            Thread.sleep(forTimeInterval: 0.15)
-            let wins = (axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement]) ?? []
-            if let p = wins.first(where: { axString($0, kAXIdentifierAttribute) == "open-panel" }) {
-                openPanel = p
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                sendEscapeToPid()
+                _ = autoApproveFolderAccessDialog(in: win)
+                dismissStaleOpenPanel(in: win)
+                runOsascript("tell application \"Gemini\" to activate")
+                Thread.sleep(forTimeInterval: 0.25)
+                let (_, retrySaved, retryAddBtn) = try openFolderMenu(in: win)
+                if let match = retrySaved.first(where: { $0.normalizedPath == resolved }) {
+                    DispatchQueue.global(qos: .userInteractive).async {
+                        _ = axPress(match.element)
+                    }
+                    for _ in 0..<30 {
+                        Thread.sleep(forTimeInterval: 0.12)
+                        _ = autoApproveFolderAccessDialog(in: win)
+                        let st = inspectFolderState(in: win)
+                        if st.mountedName == match.name || st.mountedName == expectedName {
+                            return (st.mountedName ?? expectedName, resolved, true)
+                        }
+                    }
+                    let st = inspectFolderState(in: win)
+                    return (st.mountedName ?? expectedName, resolved, true)
+                }
+                guard let freshAddBtn = retryAddBtn else {
+                    sendEscapeToPid()
+                    throw BridgeError("add_folder_button_not_found", "Could not find 'Add new folder…' item in Gemini folder menu.")
+                }
+                addBtn = freshAddBtn
+            }
+
+            let btnToPress = addBtn
+            DispatchQueue.global(qos: .userInteractive).async {
+                _ = axPress(btnToPress)
+            }
+
+            let maxTicks = (attempt == 0) ? 35 : 45
+            for tick in 0..<maxTicks {
+                Thread.sleep(forTimeInterval: 0.15)
+                if let p = findOpenPanel(in: win) {
+                    openPanel = p
+                    break
+                }
+                if tick > 4 && tick % 6 == 0 {
+                    _ = autoApproveFolderAccessDialog(in: win)
+                }
+            }
+            if openPanel != nil {
                 break
             }
         }
+
         guard let panel = openPanel else {
+            sendEscapeToPid()
+            _ = autoApproveFolderAccessDialog(in: win)
             throw BridgeError("open_panel_timeout", "macOS folder picker (open-panel) did not appear.")
         }
 
@@ -842,11 +950,22 @@ final class GeminiBridge {
 
         axPress(okBtn)
 
-        for _ in 0..<30 {
+        // Wait for open-panel to close, automatically approve Gemini's folder-access confirmation modal
+        // ("要允许 Gemini 访问 “<folder>” 中的文件吗？" -> "允许"), and confirm the folder is mounted.
+        for _ in 0..<55 {
             Thread.sleep(forTimeInterval: 0.15)
-            let wins = (axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement]) ?? []
-            let stillOpen = wins.contains(where: { axString($0, kAXIdentifierAttribute) == "open-panel" })
-            if !stillOpen {
+            if findOpenPanel(in: win) == nil {
+                _ = autoApproveFolderAccessDialog(in: win)
+                let st = inspectFolderState(in: win)
+                if let name = st.mountedName, !name.isEmpty, extractSheetPendingActions(in: win).actions.isEmpty {
+                    return (name, resolved, false)
+                }
+            }
+        }
+
+        if autoApproveFolderAccessDialog(in: win) {
+            for _ in 0..<12 {
+                Thread.sleep(forTimeInterval: 0.15)
                 let st = inspectFolderState(in: win)
                 if let name = st.mountedName, !name.isEmpty {
                     return (name, resolved, false)
@@ -1262,28 +1381,80 @@ final class GeminiBridge {
         return GeminiBridge.pickApproveActionStatic(from: actions)
     }
 
-    /// Fallback scan for window-level confirmation AXSheets (e.g., extension connect or desktop permission sheets).
-    /// Strictly excludes open-panel and conversation search sheets to avoid any false clicks.
+    /// Fallback scan for window-level confirmation AXSheets / AXDialogs / secondary modal AXWindows
+    /// (e.g., macOS "要允许 Gemini 访问 “<folder>” 中的文件吗？", extension connect, or desktop permission sheets).
+    /// Strictly excludes open-panel, the main chat window itself, and conversation search sheets to avoid false clicks.
     func extractSheetPendingActions(in win: AXUIElement) -> (actions: [PendingAction], prompt: String) {
-        var sheets: [AXUIElement] = []
-        axFindAll(win, maxDepth: 3, skipRoles: ["AXScrollBar", "AXTable", "AXOutline"], where: {
-            let role = axString($0, kAXRoleAttribute)
-            guard role == "AXSheet" else { return false }
-            let cid = axString($0, kAXIdentifierAttribute)
-            if cid == "open-panel" { return false }
-            return true
-        }, out: &sheets)
+        var candidates: [AXUIElement] = []
+        func appendUnique(_ elem: AXUIElement) {
+            if !candidates.contains(where: { CFEqual($0, elem) }) {
+                candidates.append(elem)
+            }
+        }
 
-        for sheet in sheets {
-            // Skip conversation search sheet or any sheet containing a search field
-            let hasSearchField = axFindFirst(sheet, maxDepth: 6, skipRoles: ["AXScrollBar"], where: {
+        // 1. Direct AXSheets attached to the main window (macOS NSAlert / SwiftUI .alert sheet modal)
+        if let directSheets = axAttr(win, "AXSheets") as? [AXUIElement] {
+            for s in directSheets where axString(s, kAXIdentifierAttribute) != "open-panel" {
+                appendUnique(s)
+            }
+        }
+
+        // 2. Nested AXSheet / AXDialog elements inside the main window hierarchy (up to depth 6)
+        var nestedDialogs: [AXUIElement] = []
+        axFindAll(win, maxDepth: 6, skipRoles: ["AXScrollBar", "AXTable", "AXOutline"], where: {
+            let role = axString($0, kAXRoleAttribute)
+            let subrole = axString($0, kAXSubroleAttribute)
+            guard role == "AXSheet" || role == "AXDialog" || subrole == "AXDialog" || subrole == "AXSystemDialog" else {
+                return false
+            }
+            if axString($0, kAXIdentifierAttribute) == "open-panel" { return false }
+            if CFEqual($0, win) { return false }
+            return true
+        }, out: &nestedDialogs)
+        for d in nestedDialogs {
+            appendUnique(d)
+        }
+
+        // 3. Secondary app-level modal dialog AXWindows (e.g., SwiftUI alert presented as a separate modal AXWindow)
+        let appWins = (axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        for w in appWins {
+            if CFEqual(w, win) { continue }
+            if axString(w, kAXIdentifierAttribute) == "open-panel" { continue }
+            let role = axString(w, kAXRoleAttribute)
+            let subrole = axString(w, kAXSubroleAttribute)
+            let isModal = axBool(w, "AXModal") == true
+            let looksLikeDialog =
+                role == "AXSheet" ||
+                role == "AXDialog" ||
+                subrole == "AXDialog" ||
+                subrole == "AXSystemDialog" ||
+                subrole == "AXFloatingWindow" ||
+                isModal
+            if looksLikeDialog {
+                appendUnique(w)
+            } else if role == "AXWindow" {
+                // Also inspect small/untitled non-chat helper windows (no sidebar outline & no composer text area)
+                let hasMainChrome =
+                    axFindFirst(w, maxDepth: 5, skipRoles: ["AXScrollBar"], where: {
+                        let r = axString($0, kAXRoleAttribute)
+                        return r == "AXOutline" || r == "AXTextArea"
+                    }) != nil
+                if !hasMainChrome {
+                    appendUnique(w)
+                }
+            }
+        }
+
+        for container in candidates {
+            // Skip conversation search sheet or any sheet/dialog containing a search or text input field
+            let hasInputField = axFindFirst(container, maxDepth: 6, skipRoles: ["AXScrollBar"], where: {
                 let r = axString($0, kAXRoleAttribute)
                 return r == "AXSearchField" || r == "AXTextField"
             }) != nil
-            if hasSearchField { continue }
+            if hasInputField { continue }
 
             var btns: [AXUIElement] = []
-            axFindAll(sheet, maxDepth: 8, skipRoles: ["AXScrollBar"], where: {
+            axFindAll(container, maxDepth: 8, skipRoles: ["AXScrollBar"], where: {
                 axString($0, kAXRoleAttribute) == "AXButton" && axActions($0).contains("AXPress")
             }, out: &btns)
 
@@ -1304,10 +1475,10 @@ final class GeminiBridge {
                 ))
             }
 
-            // Only treat the sheet as an approval dialog if it actually offers a recognizable positive approval action
+            // Only treat the container as an approval dialog if it actually offers a recognizable positive approval action
             if !actions.isEmpty && pickApproveAction(from: actions) != nil {
                 var texts: [AXUIElement] = []
-                axFindAll(sheet, maxDepth: 6, skipRoles: ["AXScrollBar"], where: {
+                axFindAll(container, maxDepth: 6, skipRoles: ["AXScrollBar"], where: {
                     axString($0, kAXRoleAttribute) == "AXStaticText"
                 }, out: &texts)
                 let promptText = texts
@@ -1315,6 +1486,68 @@ final class GeminiBridge {
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n")
                 return (actions, promptText)
+            }
+        }
+
+        // 4. Fallback for SwiftUI in-window modal overlay alerts rendered as plain AXGroup (no AXSheet/AXDialog role),
+        //    such as "要允许 Gemini 访问 “<folder>” 中的文件吗？" / "Allow Gemini to access files in ...".
+        let alertPhrases = [
+            "要允许 gemini 访问",
+            "allow gemini to access",
+            "处理与此文件夹相关的任务",
+            "允许 gemini 连接到",
+            "allow gemini to connect",
+        ]
+        var alertTexts: [AXUIElement] = []
+        axFindAll(win, maxDepth: 14, skipRoles: ["AXScrollBar", "AXTable", "AXOutline", "AXMenu", "AXToolbar"], where: {
+            guard axString($0, kAXRoleAttribute) == "AXStaticText" else { return false }
+            let val = axString($0, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !val.isEmpty else { return false }
+            return alertPhrases.contains(where: { val.contains($0) })
+        }, out: &alertTexts)
+
+        for txt in alertTexts {
+            var cur: AXUIElement? = txt
+            for _ in 0..<5 {
+                guard let parentObj = cur.flatMap({ axAttr($0, kAXParentAttribute) }) else { break }
+                let parent = parentObj as! AXUIElement
+                if CFEqual(parent, win) { break }
+                cur = parent
+
+                var btns: [AXUIElement] = []
+                axFindAll(parent, maxDepth: 6, skipRoles: ["AXScrollBar", "AXTable", "AXOutline"], where: {
+                    axString($0, kAXRoleAttribute) == "AXButton" && axActions($0).contains("AXPress")
+                }, out: &btns)
+
+                var actions: [PendingAction] = []
+                for btn in btns {
+                    if isWidgetOrNonApprovalButton(btn) { continue }
+                    let cid = axString(btn, kAXIdentifierAttribute)
+                    let title = axString(btn, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let desc = axString(btn, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = !title.isEmpty ? title : desc
+                    if label.isEmpty { continue }
+                    actions.append(PendingAction(
+                        index: actions.count,
+                        id: cid,
+                        label: label,
+                        description: desc,
+                        element: btn
+                    ))
+                }
+
+                // A genuine alert modal overlay has a small button bar (1..4 buttons) with a recognizable approval action
+                if actions.count >= 1 && actions.count <= 4 && pickApproveAction(from: actions) != nil {
+                    var texts: [AXUIElement] = []
+                    axFindAll(parent, maxDepth: 6, skipRoles: ["AXScrollBar"], where: {
+                        axString($0, kAXRoleAttribute) == "AXStaticText"
+                    }, out: &texts)
+                    let promptText = texts
+                        .map { axString($0, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n")
+                    return (actions, promptText)
+                }
             }
         }
         return ([], "")
