@@ -48,11 +48,11 @@ async function connectTestClient(runAx) {
   };
 }
 
-test("MCP Server v3.2.0 registers exact 26 tools and 1 MCP App UI resource with SEP-1865 & Antigravity _meta", async () => {
+test("MCP Server v3.2.1 registers exact 26 tools and 1 MCP App UI resource with SEP-1865 & Antigravity _meta", async () => {
   const { client, close } = await connectTestClient(async () => ({ ok: true }));
   try {
-    assert.equal(SERVER_VERSION, "3.2.0");
-    assert.deepEqual(client.getServerVersion(), { name: "anti2gemini", version: "3.2.0" });
+    assert.equal(SERVER_VERSION, "3.2.1");
+    assert.deepEqual(client.getServerVersion(), { name: "anti2gemini", version: "3.2.1" });
 
     const { tools } = await client.listTools();
     assert.equal(tools.length, 26, `Expected exactly 26 tools, got ${tools.length}`);
@@ -804,7 +804,7 @@ test("Merged and killed persistent-slot workers isolate historical git diffs and
   }
 });
 
-test("CLI stdio entrypoint starts cleanly and logs v3.2.0 banner", async () => {
+test("CLI stdio entrypoint starts cleanly and logs v3.2.1 banner", async () => {
   const indexPath = path.resolve(__dirname, "../index.mjs");
   const stderrOut = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [indexPath], {
@@ -820,7 +820,7 @@ test("CLI stdio entrypoint starts cleanly and logs v3.2.0 banner", async () => {
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
-      if (stderr.includes("[anti2gemini-mcp v3.2.0] ready")) {
+      if (stderr.includes("[anti2gemini-mcp v3.2.1] ready")) {
         clearTimeout(timer);
         child.stdin.end();
         child.kill("SIGTERM");
@@ -833,5 +833,5 @@ test("CLI stdio entrypoint starts cleanly and logs v3.2.0 banner", async () => {
     });
   });
 
-  assert.ok(stderrOut.includes("[anti2gemini-mcp v3.2.0] ready"));
+  assert.ok(stderrOut.includes("[anti2gemini-mcp v3.2.1] ready"));
 });

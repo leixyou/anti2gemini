@@ -58,7 +58,7 @@ const transport = new StdioClientTransport({
   command: process.execPath,
   args: [path.join(rootDir, "mcp-server/index.mjs")],
 });
-const client = new Client({ name: "anti2gemini-regression", version: "3.2.0" });
+const client = new Client({ name: "anti2gemini-regression", version: "3.2.1" });
 await client.connect(transport);
 
 let origConvId = null;

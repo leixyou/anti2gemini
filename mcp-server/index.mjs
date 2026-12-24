@@ -30,7 +30,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_AX_BIN = path.resolve(__dirname, "../native/bin/gemini-ax");
 const AX_BIN = process.env.GEMINI_AX_BIN || DEFAULT_AX_BIN;
-export const SERVER_VERSION = "3.2.0";
+export const SERVER_VERSION = "3.2.1";
 
 /**
  * Execute the native macOS Accessibility bridge binary (`gemini-ax`).

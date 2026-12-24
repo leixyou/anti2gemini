@@ -1,6 +1,6 @@
 {
   "name": "anti2gemini-mcp-server",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "description": "MCP server bridging Antigravity to the native macOS Gemini App via macOS Accessibility API",
   "license": "MIT",
   "author": "leixyou",
