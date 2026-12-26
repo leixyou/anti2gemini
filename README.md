@@ -221,6 +221,8 @@ anti2gemini/
 - 本项目依赖 macOS 版 `/Applications/Gemini.app` 的辅助功能组件树结构；如未来 `Gemini.app` 发生大幅 UI 改版，可能需要微调 [main.swift](native/Sources/main.swift) 中的控件标识符。
 - `Gemini.app` 内置 Shell 的默认 `PATH` 可能不含 `/opt/homebrew/bin`；如果任务涉及 `node`/`npm`/`python3`/`uv` 等命令，建议在提示词中注明 `export PATH="/opt/homebrew/bin:$PATH"`（`gemini-swarm` 已自动附带该提示）。
 - `auto_approve` 默认为 `true`（仅自动点击 Gemini App 对话内的确认卡片，绝不触碰 macOS 系统弹窗，并严格过滤拒绝/取消类按钮）；如需手动审核某次任务，传 `auto_approve: false` 即可。
+
+
 [![M8ven Score](https://m8ven.ai/badge/mcp/leixyou-anti2gemini-h42cey?v=9537de8334341c6ac53c918bb58087e6)](https://m8ven.ai/mcp/leixyou-anti2gemini-h42cey?s=readme)
 ## License
 
